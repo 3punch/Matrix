@@ -1,0 +1,52 @@
+simulation:
+  tick_seconds: 2.0
+  minutes_per_tick: 15
+  movement_per_tick: 1    # maximum orthogonal grid steps per tick
+  start_hour: 8
+  start_minute: 0
+  days: 7                 # null = unlimited
+  ticks_per_plan: 4       # first tick, then every 4 ticks
+
+agents:
+  count: 2                # 1=Aria, 2=Aria+Sara, 3=plus Dr Karimi
+
+behavior:
+  hunger_threshold: 65    # eat at or above this value
+  energy_threshold: 25    # rest/sleep at or below this value
+  focus_threshold: 45
+  social_threshold: 30
+  hunger_per_tick: 5
+  energy_per_tick: 1
+  focus_per_tick: 1
+  social_per_tick: 1
+  meal_recovery: 25       # per eating tick (2 ticks)
+  sleep_recovery: 25      # per sleeping tick (3 ticks)
+  rest_recovery: 10       # per resting tick (2 ticks)
+  study_recovery: 15      # per studying tick (2 ticks)
+  social_recovery: 10     # ambient social recovery while resting
+  cooldown_ticks: 4
+  sleep_start_hour: 23
+  sleep_end_hour: 6       # exclusive; dorm sleep is 23:00–05:59
+  conversation_radius: 2  # Manhattan distance; 0 means same tile
+  conversation_cooldown_ticks: 4
+  conversation_social_recovery: 15
+
+memory:
+  enabled: true
+  path: data/memories.sqlite3  # :memory: keeps only the current process
+  retrieval_limit: 3
+  recency_half_life_ticks: 24
+  session: default
+
+llm:
+  enabled: true           # optional; falls back to rules if Ollama is unavailable
+  model: qwen2.5:3b
+  base_url: http://127.0.0.1:11434
+  timeout_seconds: 15
+  retries: 1              # retry transient network/5xx failures once
+  retry_delay_seconds: 0.5
+  temperature: 0.2
+  max_tokens: 160
+  seed: 42                # null disables the fixed seed
+  plan_on_events: true    # completed actions can request a fresh plan
+  failure_backoff_ticks: 8
