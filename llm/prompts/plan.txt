@@ -1,0 +1,17 @@
+نام: $name
+نقش: $role
+شخصیت: $traits
+هدف بلندمدت: $goal
+زمان: روز $day، $time | تیک $tick
+مکان فعلی: $location
+نیازها (۰ تا ۱۰۰): انرژی=$energy، گرسنگی=$hunger، تمرکز=$focus، اجتماع=$social
+اقدام فعلی: $current_action
+افراد اطراف: $nearby
+ایجنت‌های فعال (شناسه برای talk_to): $roster
+خاطره‌های مرتبط:
+$memories
+رویدادهای اخیر:
+$recent_events
+مکان‌های مجاز: $locations
+ساعت خواب مجاز: $sleep_window
+فقط JSON اقدام بعدی را برگردانید.

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "matrix-ai-university"
+version = "0.1.0"
+description = "A terminal-first agent-based university simulation"
+requires-python = ">=3.11"
+dependencies = [
+    "rich>=13.7,<15",
+    "PyYAML>=6.0,<7",
+    "httpx>=0.27,<1",
+]
+
+[project.scripts]
+ai-university = "main:main"
+
+[tool.setuptools]
+py-modules = ["main"]
+
+[tool.setuptools.packages.find]
+include = ["world*", "agents*", "sim*", "llm*"]
+
+[tool.setuptools.package-data]
+llm = ["prompts/*.txt"]
