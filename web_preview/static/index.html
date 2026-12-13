@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Matrix — AI University</title>
+  <link rel="stylesheet" href="./static/style.css">
+  <script src="./static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">M<span></span></div>
+      <div>
+        <h1>Matrix <span>AI University</span></h1>
+        <p>شبیه‌سازی عامل‌محور دانشگاه</p>
+      </div>
+    </div>
+    <div class="connection" id="connection"><span></span><b>در حال اتصال</b></div>
+  </header>
+
+  <main class="shell">
+    <section class="hero">
+      <div>
+        <span class="eyebrow">LIVE SIMULATION / DAY 4</span>
+        <h2>یک دانشگاه زنده، در مرورگر شما.</h2>
+        <p>نقشه، نیازها، گفت‌وگو و حافظهٔ ایجنت‌ها را زنده ببینید؛ بدون نیاز به Ollama.</p>
+      </div>
+      <div class="clock-card" dir="ltr">
+        <span>SIMULATION CLOCK</span>
+        <strong id="clock-time">08:00</strong>
+        <small id="clock-meta">Day 1 · Tick 0</small>
+      </div>
+    </section>
+
+    <section class="controls" aria-label="کنترل شبیه‌سازی">
+      <div class="control-group">
+        <button id="play" class="button primary" type="button"><span>▶</span> شروع</button>
+        <button id="step" class="button" type="button"><span>⏭</span> یک تیک</button>
+        <button id="reset" class="button" type="button"><span>↺</span> ریست</button>
+      </div>
+      <div class="control-group">
+        <button id="talk" class="button secondary" type="button"><span>💬</span> گفت‌وگوی آریا و سارا</button>
+        <button id="demo" class="button accent" type="button"><span>✦</span> نمایش یادآوری</button>
+      </div>
+      <div class="status-chip" id="status-chip"><span></span><b>متوقف</b></div>
+    </section>
+
+    <div class="dashboard">
+      <section class="panel map-panel">
+        <div class="panel-heading"><div><h3>نقشهٔ دانشگاه</h3><p>۲۰ × ۱۰ خانه • حرکت افقی و عمودی</p></div><span class="badge">WORLD</span></div>
+        <div id="map" class="map" aria-label="نقشهٔ دانشگاه"></div>
+        <div class="legend" id="legend"></div>
+      </section>
+
+      <section class="panel agents-panel">
+        <div class="panel-heading"><div><h3>ایجنت‌ها</h3><p>نیازها، موقعیت و اقدام فعلی</p></div><span class="badge" id="agent-count">2 ACTIVE</span></div>
+        <div id="agents" class="agents"></div>
+      </section>
+
+      <section class="panel dialogue-panel">
+        <div class="panel-heading"><div><h3>گفت‌وگو</h3><p>دیالوگ فارسی و ارجاع به حافظه</p></div><span class="badge">DIALOGUE</span></div>
+        <div id="dialogues" class="dialogues"><div class="empty">هنوز گفت‌وگویی ثبت نشده است. «نمایش یادآوری» را بزنید.</div></div>
+      </section>
+
+      <section class="panel memory-panel">
+        <div class="panel-heading"><div><h3>حافظه</h3><p>آخرین خاطره‌های SQLite</p></div><select id="memory-agent" aria-label="انتخاب ایجنت برای حافظه"></select></div>
+        <div id="memories" class="memories"><div class="empty">حافظه پس از اولین تیک یا گفتگو ظاهر می‌شود.</div></div>
+      </section>
+
+      <section class="panel events-panel">
+        <div class="panel-heading"><div><h3>رویدادها</h3><p>آخرین اتفاق‌های شبیه‌سازی</p></div><span class="badge">EVENT LOG</span></div>
+        <div id="events" class="events"></div>
+      </section>
+    </div>
+
+    <footer class="footer"><span>Matrix / AI University</span><span>Python • Rich • SQLite • Browser Preview</span></footer>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
