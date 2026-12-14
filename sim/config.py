@@ -8,6 +8,8 @@ from urllib.parse import urlparse
 
 import yaml
 
+from sim.events import DEFAULT_RANDOM_EVENT_TYPES, RANDOM_EVENT_DEFINITIONS
+
 
 class ConfigError(ValueError):
     """A user-facing configuration error."""
@@ -88,6 +90,16 @@ class SimulationConfig:
     memory_retrieval_limit: int = 3
     memory_recency_half_life_ticks: int = 24
     memory_session: str = "default"
+    reflection_enabled: bool = True
+    reflection_interval_ticks: int = 12
+    reflection_min_observations: int = 2
+    reflection_min_importance: int = 3
+    reflection_window: int = 8
+    random_events_enabled: bool = True
+    random_event_interval_ticks: int = 16
+    random_event_probability: float = 0.25
+    random_event_seed: int | None = 42
+    random_event_types: tuple[str, ...] = DEFAULT_RANDOM_EVENT_TYPES
     behavior: BehaviorConfig = field(default_factory=BehaviorConfig)
 
     def __post_init__(self) -> None:
@@ -151,6 +163,34 @@ class SimulationConfig:
             raise ConfigError("memory.recency_half_life_ticks must be a positive integer")
         if not isinstance(self.memory_session, str) or not self.memory_session.strip():
             raise ConfigError("memory.session must be a non-empty string")
+        if type(self.reflection_enabled) is not bool:
+            raise ConfigError("reflections.enabled must be true or false")
+        if type(self.reflection_interval_ticks) is not int or self.reflection_interval_ticks < 1:
+            raise ConfigError("reflections.interval_ticks must be a positive integer")
+        if type(self.reflection_min_observations) is not int or self.reflection_min_observations < 1:
+            raise ConfigError("reflections.min_observations must be a positive integer")
+        if type(self.reflection_min_importance) is not int or not 0 <= self.reflection_min_importance <= 10:
+            raise ConfigError("reflections.min_importance must be an integer from 0 to 10")
+        if type(self.reflection_window) is not int or not 1 <= self.reflection_window <= 50:
+            raise ConfigError("reflections.window must be an integer from 1 to 50")
+        if self.reflection_min_observations > self.reflection_window:
+            raise ConfigError("reflections.min_observations cannot exceed reflections.window")
+        if type(self.random_events_enabled) is not bool:
+            raise ConfigError("random_events.enabled must be true or false")
+        if type(self.random_event_interval_ticks) is not int or self.random_event_interval_ticks < 1:
+            raise ConfigError("random_events.interval_ticks must be a positive integer")
+        if (type(self.random_event_probability) not in (int, float) or not isfinite(self.random_event_probability)
+                or not 0 <= self.random_event_probability <= 1):
+            raise ConfigError("random_events.probability must be a finite number from 0 to 1")
+        if self.random_event_seed is not None and (type(self.random_event_seed) is not int or self.random_event_seed < 0):
+            raise ConfigError("random_events.seed must be a non-negative integer or null")
+        if not isinstance(self.random_event_types, (list, tuple)) or not self.random_event_types:
+            raise ConfigError("random_events.types must be a non-empty list of event IDs")
+        if any(not isinstance(value, str) or value not in RANDOM_EVENT_DEFINITIONS for value in self.random_event_types):
+            raise ConfigError("random_events.types contains an unknown event ID")
+        if len(set(self.random_event_types)) != len(self.random_event_types):
+            raise ConfigError("random_events.types must not contain duplicate event IDs")
+        object.__setattr__(self, "random_event_types", tuple(self.random_event_types))
         if not isinstance(self.behavior, BehaviorConfig):
             raise ConfigError("behavior must be a BehaviorConfig")
 
@@ -171,6 +211,16 @@ def _behavior_config(data: Mapping[str, Any]) -> BehaviorConfig:
     return BehaviorConfig(**{name: data.get(name, getattr(defaults, name)) for name in names})
 
 
+def _phase_section(data: Mapping[str, Any], name: str, alias: str, allowed: set[str]) -> Mapping[str, Any]:
+    if name in data and alias in data:
+        raise ConfigError(f"use either {name} or {alias}, not both")
+    section = _section(data, name if name in data else alias)
+    unknown = set(section) - allowed
+    if unknown:
+        raise ConfigError(f"unknown {name} setting: {', '.join(sorted(map(str, unknown)))}")
+    return section
+
+
 def load_config(path: Path | None = None) -> SimulationConfig:
     if path is None:
         return SimulationConfig()
@@ -188,6 +238,10 @@ def load_config(path: Path | None = None) -> SimulationConfig:
     agents = _section(data, "agents")
     llm = _section(data, "llm")
     memory = _section(data, "memory")
+    reflections = _phase_section(data, "reflections", "reflection",
+                                  {"enabled", "interval_ticks", "min_observations", "min_importance", "window"})
+    random_events = _phase_section(data, "random_events", "events",
+                                   {"enabled", "interval_ticks", "probability", "seed", "types"})
     behavior = _behavior_config(_section(data, "behavior"))
     defaults = SimulationConfig()
     return SimulationConfig(
@@ -215,5 +269,15 @@ def load_config(path: Path | None = None) -> SimulationConfig:
         memory_retrieval_limit=memory.get("retrieval_limit", defaults.memory_retrieval_limit),
         memory_recency_half_life_ticks=memory.get("recency_half_life_ticks", defaults.memory_recency_half_life_ticks),
         memory_session=memory.get("session", defaults.memory_session),
+        reflection_enabled=reflections.get("enabled", defaults.reflection_enabled),
+        reflection_interval_ticks=reflections.get("interval_ticks", defaults.reflection_interval_ticks),
+        reflection_min_observations=reflections.get("min_observations", defaults.reflection_min_observations),
+        reflection_min_importance=reflections.get("min_importance", defaults.reflection_min_importance),
+        reflection_window=reflections.get("window", defaults.reflection_window),
+        random_events_enabled=random_events.get("enabled", defaults.random_events_enabled),
+        random_event_interval_ticks=random_events.get("interval_ticks", defaults.random_event_interval_ticks),
+        random_event_probability=random_events.get("probability", defaults.random_event_probability),
+        random_event_seed=random_events.get("seed", defaults.random_event_seed),
+        random_event_types=random_events.get("types", defaults.random_event_types),
         behavior=behavior,
     )

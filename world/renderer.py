@@ -160,6 +160,11 @@ def _event_text(scheduler: Scheduler, width: int) -> Text:
             general = general[-1:]
         else:
             general = general[-2:] if dialogue else general[-4:]
+        important = [(index, event) for index, event in general if event.kind in ("reflection", "random_event")]
+        recent_important = [(index, event) for index, event in enumerate(events)
+                            if event.kind in ("reflection", "random_event")][-1:]
+        if dialogue and recent_important and not important:
+            general = general[-1:] + recent_important if width >= 74 else recent_important
         selected = [event for _, event in sorted({index: event for index, event in general + dialogue}.items())]
     else:
         selected = events[-4:]
@@ -168,7 +173,7 @@ def _event_text(scheduler: Scheduler, width: int) -> Text:
             text.append("\n")
         line = Text()
         line.append(f"D{event.day} {event.time}  ", style="dim")
-        line.append(event.message)
+        line.append(event.message, style={"reflection": "magenta", "random_event": "yellow"}.get(event.kind, ""))
         if width >= 74 or event.kind != "dialogue":
             line.truncate(max(20, width - 6), overflow="ellipsis")
         text.append_text(line)
