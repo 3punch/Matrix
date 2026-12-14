@@ -23,9 +23,9 @@
   <main class="shell">
     <section class="hero">
       <div>
-        <span class="eyebrow">LIVE SIMULATION / DAY 4</span>
+        <span class="eyebrow">LIVE SIMULATION / DAY 5</span>
         <h2>یک دانشگاه زنده، در مرورگر شما.</h2>
-        <p>نقشه، نیازها، گفت‌وگو و حافظهٔ ایجنت‌ها را زنده ببینید؛ بدون نیاز به Ollama.</p>
+        <p>نقشه، نیازها، گفت‌وگو، بازتاب و رویدادهای دانشگاه را زنده ببینید؛ بدون نیاز به Ollama.</p>
       </div>
       <div class="clock-card" dir="ltr">
         <span>SIMULATION CLOCK</span>
@@ -65,8 +65,20 @@
       </section>
 
       <section class="panel memory-panel">
-        <div class="panel-heading"><div><h3>حافظه</h3><p>آخرین خاطره‌های SQLite</p></div><select id="memory-agent" aria-label="انتخاب ایجنت برای حافظه"></select></div>
+        <div class="panel-heading"><div><h3>حافظه</h3><p>آخرین خاطره‌های SQLite</p></div><div class="panel-actions"><select id="memory-agent" aria-label="انتخاب ایجنت برای حافظه"></select><button id="reflect" class="button compact" type="button">بازتاب دستی</button></div></div>
         <div id="memories" class="memories"><div class="empty">حافظه پس از اولین تیک یا گفتگو ظاهر می‌شود.</div></div>
+      </section>
+
+      <section class="panel reflections-panel">
+        <div class="panel-heading"><div><h3>بازتاب‌های ایجنت‌ها</h3><p>بازتاب‌های این اجرا با ارجاع به حافظه</p></div><span class="badge">REFLECTIONS</span></div>
+        <div id="reflections" class="reflections"><div class="empty">بازتاب خودکار پس از جمع‌آوری مشاهده‌های کافی ظاهر می‌شود.</div></div>
+      </section>
+
+      <section class="panel analysis-panel">
+        <div class="panel-heading"><div><h3>رویدادها و تحلیل</h3><p>آمار این اجرا و کنترل رویدادهای دانشگاه</p></div><a class="button compact download" href="./api/analysis" download="matrix-analysis.json">دانلود JSON</a></div>
+        <div id="analysis" class="analysis"></div>
+        <div class="event-controls"><select id="event-type" aria-label="انتخاب رویداد دانشگاه"></select><button id="trigger-event" class="button secondary compact" type="button">اجرای رویداد</button><button id="random-toggle" class="button compact" type="button">رویداد خودکار</button></div>
+        <div id="world-events" class="world-events"></div>
       </section>
 
       <section class="panel events-panel">

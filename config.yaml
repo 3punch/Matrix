@@ -38,6 +38,20 @@ memory:
   recency_half_life_ticks: 24
   session: default
 
+reflections:
+  enabled: true
+  interval_ticks: 12      # evaluate every 3 simulated hours at 15 minutes/tick
+  min_observations: 2
+  min_importance: 3       # observations below this importance are ignored
+  window: 8               # newest eligible, not-yet-reflected observations
+
+random_events:
+  enabled: true
+  interval_ticks: 16      # evaluate every 4 simulated hours at 15 minutes/tick
+  probability: 0.25       # 0 disables automatic occurrence; 1 guarantees a draw
+  seed: 42                # null uses a nondeterministic local random generator
+  types: [power_outage, guest_lecture, club_fair, cafeteria_special, rain, exam_announcement]
+
 llm:
   enabled: true           # optional; falls back to rules if Ollama is unavailable
   model: qwen2.5:3b

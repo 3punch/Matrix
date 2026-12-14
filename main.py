@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import json
 import math
 import sqlite3
 from dataclasses import replace
@@ -15,6 +16,7 @@ from agents.agent import resolve_agent_id
 from agents.memory import MemoryStore
 from llm.ollama_client import OllamaClient, OllamaError, OllamaModelNotFound
 from sim.config import ConfigError, load_config
+from sim.events import DEFAULT_RANDOM_EVENT_TYPES
 from sim.scheduler import Scheduler
 from world.renderer import build_layout, render_snapshot
 
@@ -49,6 +51,19 @@ def _nonnegative_float(value: str) -> float:
     return number
 
 
+def _probability(value: str) -> float:
+    number = _nonnegative_float(value)
+    if number > 1:
+        raise argparse.ArgumentTypeError("must be between 0 and 1")
+    return number
+
+
+def _event_seed(value: str) -> int | None:
+    if value.casefold() in ("random", "none", "null"):
+        return None
+    return _nonnegative_int(value)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Matrix / AI University — agents, memories and optional Ollama planning")
     parser.add_argument("--config", type=Path, help="YAML config path (default: config.yaml beside main.py)")
@@ -76,6 +91,23 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--topic", help="conversation topic for --talk or --demo")
     parser.add_argument("--message", help="optional first line for --talk or --demo")
     parser.add_argument("--demo", "--demo-conversation", action="store_true", help="run an offline Aria/Sara conversation and later recall")
+    reflections = parser.add_mutually_exclusive_group()
+    reflections.add_argument("--reflections", dest="reflections", action="store_true", help="enable automatic reflections")
+    reflections.add_argument("--no-reflections", dest="reflections", action="store_false", help="disable automatic reflections")
+    parser.set_defaults(reflections=None)
+    parser.add_argument("--reflection-interval", type=_positive_int, help="ticks between automatic reflection checks")
+    parser.add_argument("--reflect", metavar="AGENT", help="explicitly reflect on new observations at the end of the run")
+    events = parser.add_mutually_exclusive_group()
+    events.add_argument("--random-events", dest="random_events", action="store_true", help="enable automatic random events")
+    events.add_argument("--no-random-events", dest="random_events", action="store_false", help="disable automatic random events")
+    parser.set_defaults(random_events=None)
+    parser.add_argument("--event", action="append", choices=DEFAULT_RANDOM_EVENT_TYPES, help="trigger an event at tick 0 (repeatable)")
+    parser.add_argument("--event-seed", type=_event_seed, default=argparse.SUPPRESS,
+                        help="non-negative random seed, or random/none for no fixed seed")
+    parser.add_argument("--event-probability", type=_probability, help="chance at each event interval (0 to 1)")
+    parser.add_argument("--event-interval", type=_positive_int, help="ticks between automatic event checks")
+    parser.add_argument("--analysis", "--analysis-json", nargs="?", const="-", metavar="PATH",
+                        help="write a JSON analysis report; omit PATH or use - for JSON-only stdout")
     parser.add_argument("--no-live", action="store_true", help="render one snapshot; --ticks N advances without sleeping")
     parser.add_argument("--width", type=_positive_int, help="set the terminal render width (minimum 44)")
     return parser
@@ -139,6 +171,37 @@ def _show_memories(console: Console, config, agent: str, query: str | None) -> i
     return 0
 
 
+def _manual_reflection(console: Console, scheduler: Scheduler, args) -> int:
+    if not args.reflect:
+        return 0
+    if scheduler.memory is None:
+        console.print("حافظه غیرفعال است؛ بازتاب ممکن نیست.", style="red", markup=False)
+        return 2
+    record = scheduler.reflect(args.reflect, force=True)
+    if record is None:
+        if args.analysis != "-":
+            console.print("مشاهدهٔ جدید و واجد شرایط برای بازتاب وجود ندارد.", style="yellow", markup=False)
+        return 0
+    if args.analysis != "-":
+        console.print(f"#{record.id} {record.content}", style="magenta", markup=False)
+    return 0
+
+
+def _emit_analysis(console: Console, scheduler: Scheduler, destination: str) -> int:
+    data = json.dumps(scheduler.analysis(), ensure_ascii=False, indent=2)
+    if destination == "-":
+        print(data)
+        return 0
+    try:
+        path = Path(destination)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data + "\n", encoding="utf-8")
+    except OSError as exc:
+        console.print(f"خروجی تحلیل نوشته نشد: {exc}", style="red", markup=False)
+        return 1
+    return 0
+
+
 def _print_exchange(console: Console, scheduler: Scheduler, exchange) -> None:
     speaker = scheduler.get_agent(exchange.speaker_id)
     listener = scheduler.get_agent(exchange.listener_id)
@@ -155,7 +218,8 @@ async def _run_demo(console: Console, scheduler: Scheduler, args) -> int:
     topic = args.topic or "پروژه گروهی"
     message = args.message or ("سارا، برای پروژهٔ گروهی با هم کار کنیم؟" if topic == "پروژه گروهی"
                                else f"سارا، دربارهٔ {topic} با هم صحبت کنیم؟")
-    console.print("نمایش گفت‌وگو و یادآوری آریا و سارا", style="bold cyan", markup=False)
+    if args.analysis != "-":
+        console.print("نمایش گفت‌وگو و یادآوری آریا و سارا", style="bold cyan", markup=False)
     try:
         if not scheduler.talk_to("aria", "sara", topic=topic, message=message):
             console.print(scheduler.events[-1].message, style="red", markup=False)
@@ -167,7 +231,8 @@ async def _run_demo(console: Console, scheduler: Scheduler, args) -> int:
         if not scheduler.dialogues:
             console.print("گفت‌وگوی اول شروع نشد.", style="red", markup=False)
             return 1
-        _print_exchange(console, scheduler, scheduler.dialogues[-1])
+        if args.analysis != "-":
+            _print_exchange(console, scheduler, scheduler.dialogues[-1])
         while scheduler.clock.ticks < 4:
             await scheduler.advance_async(wait_for_plan=False)
         if not scheduler.talk_to("sara", "aria", topic=topic):
@@ -180,18 +245,21 @@ async def _run_demo(console: Console, scheduler: Scheduler, args) -> int:
         if len(scheduler.dialogues) < 2:
             console.print("گفت‌وگوی دوم شروع نشد.", style="red", markup=False)
             return 1
-        _print_exchange(console, scheduler, scheduler.dialogues[-1])
+        if args.analysis != "-":
+            _print_exchange(console, scheduler, scheduler.dialogues[-1])
         target = max(6, args.ticks or 6)
         while scheduler.clock.ticks < target:
             await scheduler.advance_async(wait_for_plan=False)
-        render_snapshot(console, scheduler)
-        return 0
+        result = _manual_reflection(console, scheduler, args)
+        if args.analysis != "-":
+            render_snapshot(console, scheduler)
+        return result
     finally:
         await scheduler.close()
 
 
 async def _run(console: Console, scheduler: Scheduler, args) -> int:
-    live = console.is_terminal and not args.no_live
+    live = console.is_terminal and not args.no_live and args.analysis != "-"
     limit = args.ticks if args.ticks is not None else scheduler.limit_ticks
     try:
         if args.talk:
@@ -202,15 +270,18 @@ async def _run(console: Console, scheduler: Scheduler, args) -> int:
             await _run_live(console, scheduler, limit)
             if limit is not None:
                 await scheduler.flush_plans()
+            result = _manual_reflection(console, scheduler, args)
         else:
             if args.ticks is not None:
                 await _advance(scheduler, args.ticks, wait_for_plan=scheduler.planner is not None)
             elif args.days is not None and limit is not None:
                 await _advance(scheduler, limit, wait_for_plan=scheduler.planner is not None)
-            render_snapshot(console, scheduler)
+            result = _manual_reflection(console, scheduler, args)
+            if args.analysis != "-":
+                render_snapshot(console, scheduler)
     finally:
         await scheduler.close()
-    return 0
+    return result
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -228,6 +299,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--demo requires memory; omit --no-memory")
     if (args.topic or args.message) and not (args.talk or args.demo):
         parser.error("--topic and --message require --talk or --demo")
+    if args.analysis is not None and (args.memories or args.check_llm):
+        parser.error("--analysis cannot be combined with --memories or --check-llm")
+    if args.reflect and args.no_memory:
+        parser.error("--reflect requires memory; omit --no-memory")
+    if args.reflect and (args.memories or args.check_llm):
+        parser.error("--reflect cannot be combined with --memories or --check-llm")
 
     try:
         config = load_config(args.config if args.config is not None else
@@ -256,6 +333,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             config = replace(config, memory_enabled=False)
         if args.memory_session is not None:
             config = replace(config, memory_session=args.memory_session)
+        if args.reflections is not None:
+            config = replace(config, reflection_enabled=args.reflections)
+        if args.reflection_interval is not None:
+            config = replace(config, reflection_interval_ticks=args.reflection_interval)
+        if args.random_events is not None:
+            config = replace(config, random_events_enabled=args.random_events)
+        if hasattr(args, "event_seed"):
+            config = replace(config, random_event_seed=args.event_seed)
+        if args.event_probability is not None:
+            config = replace(config, random_event_probability=args.event_probability)
+        if args.event_interval is not None:
+            config = replace(config, random_event_interval_ticks=args.event_interval)
         if args.demo:
             if config.agent_count < 2:
                 if args.agents is not None:
@@ -265,6 +354,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config = replace(config, memory_path=":memory:")
             if not args.llm:
                 config = replace(config, llm_enabled=False)
+            if args.random_events is None:
+                config = replace(config, random_events_enabled=False)
             config = replace(config, behavior=replace(config.behavior, hunger_threshold=100, energy_threshold=0,
                                                       focus_threshold=0, social_threshold=0))
         if args.talk:
@@ -278,6 +369,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.agents is not None:
                     parser.error(f"--talk requires --agents {required}")
                 config = replace(config, agent_count=required)
+        if args.reflect:
+            if not config.memory_enabled:
+                parser.error("--reflect requires memory; enable memory or omit --no-memory")
+            agent_id = resolve_agent_id(args.reflect)
+            if agent_id is None:
+                parser.error("--reflect accepts aria, sara or karimi (names and markers are also accepted)")
+            required = 3 if agent_id == "karimi" else (2 if agent_id == "sara" else 1)
+            if config.agent_count < required:
+                if args.agents is not None:
+                    parser.error(f"--reflect requires --agents {required}")
+                config = replace(config, agent_count=required)
     except ConfigError as exc:
         parser.error(str(exc))
 
@@ -288,11 +390,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _show_memories(console, config, args.memories, args.query)
     scheduler = Scheduler(config, plan_log_path=args.plan_log)
     try:
+        for event_type in args.event or ():
+            scheduler.trigger_event(event_type)
         if args.demo:
-            return asyncio.run(_run_demo(console, scheduler, args))
-        return asyncio.run(_run(console, scheduler, args))
+            result = asyncio.run(_run_demo(console, scheduler, args))
+        else:
+            result = asyncio.run(_run(console, scheduler, args))
+        if result == 0 and args.analysis is not None:
+            return _emit_analysis(console, scheduler, args.analysis)
+        return result
     except KeyboardInterrupt:
-        console.print("\nSimulation stopped (Ctrl+C).", style="dim", markup=False)
+        if args.analysis != "-":
+            console.print("\nSimulation stopped (Ctrl+C).", style="dim", markup=False)
+        if args.analysis is not None:
+            return _emit_analysis(console, scheduler, args.analysis)
         return 0
 
 

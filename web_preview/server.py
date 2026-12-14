@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import threading
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +14,7 @@ from urllib.parse import urlsplit
 
 from agents.actions import Action
 from sim.config import SimulationConfig
+from sim.events import event_catalog
 from sim.scheduler import Scheduler
 from world.map import Position
 
@@ -51,6 +53,7 @@ class PreviewApp:
         config = self.config
         if demo:
             config = replace(config, agent_count=max(2, config.agent_count), memory_path=":memory:",
+                             random_events_enabled=False,
                              behavior=replace(config.behavior, hunger_threshold=100, energy_threshold=0,
                                               focus_threshold=0, social_threshold=0))
         self.scheduler = Scheduler(config)
@@ -80,8 +83,9 @@ class PreviewApp:
 
     def control(self, payload: dict[str, Any]) -> dict[str, Any]:
         action = payload.get("action")
-        if action not in {"play", "pause", "step", "reset", "demo", "talk"}:
-            raise ValueError("action must be play, pause, step, reset, demo or talk")
+        if action not in {"play", "pause", "step", "reset", "demo", "talk", "event", "trigger_event",
+                          "reflect", "random_events", "toggle_random_events"}:
+            raise ValueError("action must be play, pause, step, reset, demo, talk, event, reflect or random_events")
         with self.lock:
             if action == "play":
                 self.running = True
@@ -112,6 +116,24 @@ class PreviewApp:
                     raise ValueError("message must be a string up to 240 characters")
                 if not self.scheduler.talk_to(speaker, listener, topic=topic, message=message):
                     raise ValueError(self.scheduler.events[-1].message)
+            elif action in ("event", "trigger_event"):
+                event_type = payload.get("event", payload.get("event_type", payload.get("type")))
+                if not isinstance(event_type, str):
+                    raise ValueError("event must be a known event type")
+                self.scheduler.trigger_event(event_type)
+            elif action == "reflect":
+                agent = payload.get("agent", "aria")
+                if not isinstance(agent, str):
+                    raise ValueError("agent must be a string")
+                if self.scheduler.get_agent(agent) is None:
+                    raise ValueError("agent is not active in the simulation")
+                if self.scheduler.reflect(agent, force=True) is None:
+                    raise ValueError("مشاهدهٔ جدید و واجد شرایط برای بازتاب وجود ندارد.")
+            elif action in ("random_events", "toggle_random_events"):
+                enabled = payload.get("enabled")
+                if type(enabled) is not bool:
+                    raise ValueError("enabled must be true or false")
+                self.scheduler.set_random_events(enabled)
             return self._state()
 
     def _state(self) -> dict[str, Any]:
@@ -130,7 +152,8 @@ class PreviewApp:
                 "action_progress": agent.action_progress, "conversation_partner": agent.conversation_partner,
                 "planner": scheduler._agent_planner_status.get(agent.id, scheduler.planner_status),
             })
-            records = scheduler.memory.recent(agent.id, 6) if scheduler.memory is not None else []
+            records = (scheduler.memory.recent(agent.id, 6, session_id=scheduler._memory_session())
+                       if scheduler.memory is not None else [])
             memories[agent.id] = [{
                 "id": record.id, "kind": record.kind.value, "content": record.content,
                 "tick": record.tick, "day": record.day, "time": record.time,
@@ -148,8 +171,8 @@ class PreviewApp:
                      for item in scheduler.world.locations.values()]
         events = [{"day": event.day, "time": event.time, "message": event.message,
                    "kind": event.kind, "agent": event.agent_id, "listener": event.listener_id,
-                   "topic": event.topic, "memory_ids": list(event.memory_ids)}
-                  for event in list(scheduler.events)[-20:]]
+                   "topic": event.topic, "memory_ids": list(event.memory_ids), "source": event.source,
+                   "event_type": event.event_type} for event in list(scheduler.events)[-20:]]
         dialogues = [{"speaker": item.speaker_id, "listener": item.listener_id, "topic": item.topic,
                       "speaker_line": item.speaker_line, "listener_line": item.listener_line,
                       "memory_ids": list(item.memory_ids)} for item in list(scheduler.dialogues)[-8:]]
@@ -161,11 +184,16 @@ class PreviewApp:
             "world": {"width": scheduler.world.width, "height": scheduler.world.height,
                       "tiles": tiles, "locations": locations},
             "agents": agents, "events": events, "dialogues": dialogues, "memories": memories,
+            "event_catalog": event_catalog(), "analysis": scheduler.analysis(),
         }
 
     def state(self) -> dict[str, Any]:
         with self.lock:
             return self._state()
+
+    def analysis(self) -> dict[str, Any]:
+        with self.lock:
+            return self.scheduler.analysis()
 
     def start(self) -> None:
         if self._ticker is not None:
@@ -211,6 +239,8 @@ def create_server(app: PreviewApp, host: str = "0.0.0.0", port: int = 8000) -> T
                 self._send(200, (STATIC_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
             elif path == "/api/state":
                 self._json(200, app.state())
+            elif path == "/api/analysis":
+                self._json(200, app.analysis())
             elif path == "/health":
                 self._json(200, {"status": "ok"})
             elif path in ("/static/style.css", "/static/app.js"):
@@ -245,6 +275,18 @@ def create_server(app: PreviewApp, host: str = "0.0.0.0", port: int = 8000) -> T
     return ThreadingHTTPServer((host, port), Handler)
 
 
+def _event_seed(value: str) -> int | None:
+    if value.casefold() in ("random", "none", "null"):
+        return None
+    try:
+        seed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a non-negative integer or random") from exc
+    if seed < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer or random")
+    return seed
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Matrix browser preview (offline rules by default)")
     parser.add_argument("--host", default="0.0.0.0", help="bind address (default: 0.0.0.0)")
@@ -253,6 +295,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--tick-seconds", type=float, default=2.0, help="real seconds between automatic ticks")
     parser.add_argument("--memory-db", default=":memory:", help="SQLite path; default is temporary memory")
     parser.add_argument("--auto-start", action="store_true", help="start ticking immediately")
+    parser.add_argument("--no-random-events", action="store_true", help="disable automatic random events (manual triggers still work)")
+    parser.add_argument("--no-reflections", action="store_true", help="disable automatic reflections")
+    parser.add_argument("--event-seed", type=_event_seed, default=42, help="non-negative event seed, or random (default: 42)")
     return parser
 
 
@@ -260,10 +305,13 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if not 1 <= args.port <= 65535:
         raise SystemExit("--port must be between 1 and 65535")
-    if args.tick_seconds < 0:
-        raise SystemExit("--tick-seconds must be non-negative")
+    if not math.isfinite(args.tick_seconds) or args.tick_seconds < 0:
+        raise SystemExit("--tick-seconds must be a non-negative finite number")
     config = SimulationConfig(agent_count=args.agents, tick_seconds=args.tick_seconds,
-                              llm_enabled=False, memory_enabled=True, memory_path=args.memory_db)
+                              llm_enabled=False, memory_enabled=True, memory_path=args.memory_db,
+                              random_events_enabled=not args.no_random_events,
+                              reflection_enabled=not args.no_reflections,
+                              random_event_seed=args.event_seed)
     app = PreviewApp(config, auto_start=args.auto_start)
     server = create_server(app, args.host, args.port)
     app.start()

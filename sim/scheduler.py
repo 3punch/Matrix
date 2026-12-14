@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import random
 import re
 import sqlite3
 from collections import deque
@@ -19,9 +20,11 @@ from agents.behavior import RuleBasedBehavior
 from agents.dialogue import DialogueExchange, build_dialogue
 from agents.memory import MemoryKind, MemoryRecord, MemoryStore
 from agents.planner import LLMPlanner, PlanDecision, parse_plan
+from agents.reflection import build_reflection, reflection_tags, source_ids
 from llm.ollama_client import OllamaClient
+from sim.analysis import SimulationAnalytics
 from sim.config import SimulationConfig
-from sim.events import Event
+from sim.events import RANDOM_EVENT_DEFINITIONS, Event, WorldEvent
 from world.map import Position, WorldMap
 
 
@@ -86,6 +89,11 @@ class Scheduler:
                            self.config.minutes_per_tick)
         self.events: deque[Event] = deque(maxlen=60)
         self.dialogues: deque[DialogueExchange] = deque(maxlen=30)
+        self.world_events: list[WorldEvent] = []
+        self.reflections: list[MemoryRecord] = []
+        self._random = random.Random(self.config.random_event_seed)
+        self._reflected_sources: dict[str, set[int]] = {agent.id: set() for agent in self.agents}
+        self.analytics = SimulationAnalytics(self.agents)
         self._conversation_exchanges: dict[str, DialogueExchange] = {}
         self.behavior = RuleBasedBehavior(self.config.behavior)
         self.dispatcher = ActionDispatcher(self.world, self.config.behavior,
@@ -120,10 +128,16 @@ class Scheduler:
                 self._record("حافظهٔ SQLite در دسترس نبود؛ حافظهٔ موقت جایگزین شد.")
         self.memory = self.memory_store
         if self.memory_store is not None:
-            session = self.config.memory_session if self.config.memory_session != "default" else None
+            session = self._memory_session()
             for agent in self.agents:
-                for record in reversed(self.memory_store.recent(agent.id, 5, session_id=session)):
-                    agent.remember(record.content)
+                try:
+                    for record in reversed(self.memory_store.recent(agent.id, 5, session_id=session)):
+                        agent.remember(record.content)
+                    for record in self.memory_store.list(agent.id, kind=MemoryKind.REFLECTION, session_id=session):
+                        self._reflected_sources[agent.id].update(source_ids(record))
+                except (OSError, sqlite3.Error):
+                    self._memory_error = True
+                    self._record("خواندن حافظه ممکن نبود؛ شبیه‌سازی ادامه دارد.")
         for agent in self.agents:
             location = self.world.location_at(agent.position)
             assert location is not None
@@ -147,6 +161,13 @@ class Scheduler:
             return next((agent for agent in self.agents if agent.id == value.id), None)
         return find_agent(value, self.agents)
 
+    def _memory_session(self) -> str | None:
+        return self.config.memory_session if self.config.memory_session != "default" else None
+
+    def analysis(self) -> dict[str, Any]:
+        """Return run-scoped, JSON-serializable statistics (without closing memory)."""
+        return self.analytics.report(self.clock, self.config, self.agents)
+
     def _remember(self, agent: Agent, kind: MemoryKind | str, content: str, *, importance: int = 3,
                   tags: tuple[str, ...] = ()) -> MemoryRecord | None:
         if self.memory_store is None:
@@ -161,6 +182,7 @@ class Scheduler:
                 self._record("ذخیرهٔ حافظه انجام نشد؛ شبیه‌سازی ادامه دارد.")
             return None
         agent.remember(record.content)
+        self.analytics.memory(agent.id, record.kind)
         return record
 
     def retrieve_memories(self, agent: Agent | str, query: str = "", *, limit: int | None = None,
@@ -171,15 +193,104 @@ class Scheduler:
         if not query:
             query = f"{resolved.long_term_goal} {resolved.current_action}"
         try:
-            session = self.config.memory_session if self.config.memory_session != "default" else None
             return self.memory_store.retrieve(resolved.id, query, current_tick=self.clock.ticks,
                                               limit=limit if limit is not None else self.config.memory_retrieval_limit,
-                                              kind=kind, session_id=session)
+                                              kind=kind, session_id=self._memory_session())
         except (OSError, sqlite3.Error):
             if not self._memory_error:
                 self._memory_error = True
                 self._record("خواندن حافظه ممکن نبود؛ شبیه‌سازی ادامه دارد.")
             return []
+
+    def reflect(self, agent: Agent | str | None = None, *, force: bool = False) -> MemoryRecord | None:
+        """Reflect on unseen observations; force allows one and bypasses the interval."""
+        resolved = self.get_agent(agent)
+        if resolved is None:
+            raise ValueError("agent is not active in the simulation")
+        if self.memory_store is None:
+            return None
+        try:
+            records = self.memory_store.list(resolved.id, kind=MemoryKind.OBSERVATION,
+                                             session_id=self._memory_session())
+        except (OSError, sqlite3.Error):
+            if not self._memory_error:
+                self._memory_error = True
+                self._record("خواندن حافظه ممکن نبود؛ شبیه‌سازی ادامه دارد.")
+            return None
+        seen = self._reflected_sources[resolved.id]
+        eligible = [record for record in records if record.id not in seen and
+                    record.importance >= self.config.reflection_min_importance]
+        eligible = eligible[:self.config.reflection_window]
+        minimum = 1 if force else self.config.reflection_min_observations
+        if len(eligible) < minimum:
+            return None
+        evidence = list(reversed(eligible))
+        content = build_reflection(resolved, evidence)
+        importance = min(10, max(6, max(record.importance for record in evidence)))
+        mode = "manual" if force else "automatic"
+        record = self._remember(resolved, MemoryKind.REFLECTION, content, importance=importance,
+                                tags=reflection_tags(evidence, mode))
+        if record is None:
+            return None
+        seen.update(item.id for item in evidence)
+        self.reflections.append(record)
+        self.analytics.reflection(record)
+        self._record(content, kind="reflection", agent_id=resolved.id, topic="بازتاب",
+                     memory_ids=source_ids(record))
+        self._trigger_plan(resolved)
+        return record
+
+    def set_random_events(self, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be true or false")
+        self.config = replace(self.config, random_events_enabled=enabled)
+
+    def trigger_event(self, event_type: str, *, source: str = "manual") -> WorldEvent:
+        """Announce an event globally; apply its effects only to agents in its locations."""
+        if not isinstance(event_type, str) or event_type not in RANDOM_EVENT_DEFINITIONS:
+            raise ValueError("unknown random event type")
+        if source not in ("manual", "random"):
+            raise ValueError("event source must be manual or random")
+        definition = RANDOM_EVENT_DEFINITIONS[event_type]
+        affected: list[str] = []
+        for agent in self.agents:
+            location = self.world.location_at(agent.position)
+            if location is not None and location.id in definition.locations:
+                affected.append(agent.id)
+                agent.needs.apply_effects(definition.effects)
+        event = WorldEvent(len(self.world_events) + 1, definition.id, definition.title, definition.message,
+                           self.clock.ticks, self.clock.day, self.clock.time, source, definition.locations,
+                           definition.effects, definition.importance, tuple(affected))
+        self.world_events.append(event)
+        self.analytics.world_event(event)
+        self.analytics.sample(self.agents, count=False)
+        memory_ids: list[int] = []
+        for agent in self.agents:
+            content = f"رویداد دانشگاه: {definition.title}؛ {definition.message}"
+            record = self._remember(agent, MemoryKind.OBSERVATION, content, importance=definition.importance,
+                                    tags=("random_event", definition.id, source, *definition.locations))
+            if record is not None:
+                memory_ids.append(record.id)
+            self._trigger_plan(agent)
+        self._record(f"رویداد دانشگاه: {definition.title}؛ {definition.message}", kind="random_event",
+                     topic=definition.title, memory_ids=tuple(memory_ids), source=source, event_type=event_type)
+        return event
+
+    def _random_tick(self) -> None:
+        if (not self.config.random_events_enabled or self.clock.ticks == 0
+                or self.clock.ticks % self.config.random_event_interval_ticks != 0):
+            return
+        if self.config.random_event_probability == 0 or self._random.random() >= self.config.random_event_probability:
+            return
+        self.trigger_event(self._random.choice(self.config.random_event_types), source="random")
+
+    def _finish_tick(self) -> None:
+        for agent in self.agents:
+            location = self.world.location_at(agent.position)
+            self.analytics.location(agent, location.id if location else None)
+            if (self.config.reflection_enabled and self.clock.ticks % self.config.reflection_interval_ticks == 0):
+                self.reflect(agent)
+        self.analytics.sample(self.agents)
 
     def _daily_plan(self, agent: Agent) -> None:
         key = (agent.id, self.clock.day)
@@ -245,7 +356,10 @@ class Scheduler:
             self._llm_idle_until.pop(resolved.id, None)
         result = self.dispatcher.start(resolved, action, self.clock)
         self._record_result(result)
+        if not result.succeeded:
+            self.analytics.action(resolved.id, action.kind.value, "failed")
         if result.succeeded:
+            self.analytics.action(resolved.id, action.kind.value, "started")
             self._remember_plan(resolved, action, source)
             if action.kind is ActionKind.TALK_TO and resolved.current_action == "talk_to":
                 self._begin_conversation(resolved, action)
@@ -282,6 +396,7 @@ class Scheduler:
         exchange = build_dialogue(speaker, listener, topic, speaker_memories, listener_memories, action.message)
         self._conversation_exchanges[speaker.id] = exchange
         self.dialogues.append(exchange)
+        self.analytics.dialogue(speaker.id, listener.id)
         listener.conversation_partner = speaker.id
         if listener.active_action is None:
             listener.current_action = "talk_to"
@@ -331,6 +446,7 @@ class Scheduler:
             self._update_needs(agent)
             if self.clock.day != previous_day and self.config.llm_plan_on_events:
                 self._trigger_plan(agent)
+        self._random_tick()
 
     def _plan_due(self, agent: Agent) -> bool:
         return (self.planner is not None and agent.conversation_partner is None
@@ -341,9 +457,19 @@ class Scheduler:
         recent = tuple(self.events)
         relevant = [event.message for event in recent[-3:] if not event.message.startswith(("LLM", "Ollama"))]
         query = " ".join([agent.long_term_goal, agent.current_action, *relevant])
-        memories = tuple(self.retrieve_memories(agent, query))
+        memories = self.retrieve_memories(agent, query)
+        if self.memory_store is not None:
+            try:
+                latest = self.memory_store.list(agent.id, kind=MemoryKind.REFLECTION, limit=1,
+                                                session_id=self._memory_session())
+                if latest:
+                    memories = [latest[0], *(record for record in memories if record.id != latest[0].id)]
+            except (OSError, sqlite3.Error):
+                if not self._memory_error:
+                    self._memory_error = True
+                    self._record("خواندن حافظه ممکن نبود؛ شبیه‌سازی ادامه دارد.")
         return PlanRequest(deepcopy(agent), tuple(deepcopy(item) for item in self.agents),
-                           replace(self.clock), recent, reason, memories)
+                           replace(self.clock), recent, reason, tuple(memories))
 
     async def _run_plan(self, request: PlanRequest) -> PlanDecision | PlanFailure:
         try:
@@ -435,6 +561,7 @@ class Scheduler:
 
     def _handle_outcome(self, agent: Agent, outcome: PlanDecision | PlanFailure) -> None:
         if isinstance(outcome, PlanFailure):
+            self.analytics.plan("fallback")
             self._active_plan_reasons.pop(agent.id, None)
             self._agent_planner_status[agent.id] = "fallback"
             self._refresh_planner_status()
@@ -459,6 +586,7 @@ class Scheduler:
                 self._record(f"Ollama fallback: {message}؛ قوانین جایگزین شدند.")
             return
 
+        self.analytics.plan("llm")
         self._agent_planner_status[agent.id] = "llm"
         self._refresh_planner_status()
         self._last_error.pop(agent.id, None)
@@ -524,6 +652,10 @@ class Scheduler:
                     self._begin_conversation(agent, action)
             self._record_result(result)
             if result.completed:
+                if result.succeeded:
+                    self.analytics.action(agent.id, action.kind.value, "completed")
+                else:
+                    self.analytics.action(agent.id, action.kind.value, "failed")
                 if action.kind is ActionKind.TALK_TO:
                     exchange = self._conversation_exchanges.get(agent.id)
                     self._release_conversation(agent)
@@ -547,6 +679,7 @@ class Scheduler:
             if self._plan_due(agent):
                 self._schedule_plan(agent, "cadence")
             self._process_agent(agent)
+        self._finish_tick()
 
     async def advance_async(self, wait_for_plan: bool = False) -> None:
         """Advance one tick; by default LLM work runs without blocking the simulation."""
@@ -565,6 +698,7 @@ class Scheduler:
         self._collect_finished()
         for agent in self.agents:
             self._process_agent(agent)
+        self._finish_tick()
 
     async def flush_plans(self) -> None:
         tasks = list(self._plan_tasks.values())
@@ -593,7 +727,8 @@ class Scheduler:
 
     def _record(self, message: str, *, kind: str = "event", agent_id: str | None = None,
                 listener_id: str | None = None, topic: str | None = None,
-                memory_ids: tuple[int, ...] = ()) -> None:
+                memory_ids: tuple[int, ...] = (), source: str | None = None,
+                event_type: str | None = None) -> None:
         message = re.sub(r"[\x00-\x1f\x7f]", " ", message).strip()
         self.events.append(Event(self.clock.day, self.clock.time, message, kind, agent_id, listener_id,
-                                 topic, memory_ids))
+                                 topic, memory_ids, source, event_type))

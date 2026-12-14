@@ -1,6 +1,7 @@
 const $ = (id) => document.getElementById(id);
 let latest = null;
 let selectedMemoryAgent = 'aria';
+let selectedEventType = 'guest_lecture';
 let lastConnection = null;
 
 const colors = {
@@ -143,6 +144,42 @@ function renderEvents(state) {
     <div class="event ${esc(event.kind)}"><time>D${event.day} ${esc(event.time)}</time><span>${esc(event.message)}</span></div>`).join('');
 }
 
+function renderReflections(state) {
+  const reflections = state.analysis.reflections;
+  if (!reflections.length) {
+    $('reflections').innerHTML = '<div class="empty">بازتاب خودکار پس از جمع‌آوری مشاهده‌های کافی ظاهر می‌شود.</div>';
+    return;
+  }
+  const names = new Map(state.agents.map((agent) => [agent.id, agent.name]));
+  $('reflections').innerHTML = reflections.slice().reverse().slice(0, 8).map((item) => `
+    <article class="reflection"><div class="reflection-top"><span>${esc(names.get(item.agent) || item.agent)} · ${item.mode === 'manual' ? 'دستی' : 'خودکار'}</span><span>#${item.id} · D${item.day} ${esc(item.time)}</span></div><p>${esc(item.content)}</p><small>${item.source_ids.length ? `شواهد: ${item.source_ids.map((id) => `#${id}`).join('، ')}` : 'بدون ارجاع'}</small></article>`).join('');
+}
+
+function renderAnalysis(state) {
+  const report = state.analysis;
+  const totals = report.totals;
+  const features = report.features;
+  const metrics = [['گفت‌وگو', totals.dialogues], ['بازتاب', totals.reflections], ['رویداد', totals.world_events], ['اقدام کامل', totals.actions_completed]];
+  $('analysis').innerHTML = metrics.map(([label, value]) => `<div class="metric"><b>${value}</b><span>${esc(label)}</span></div>`).join('');
+  const select = $('event-type');
+  if (select.options.length !== state.event_catalog.length) {
+    select.innerHTML = state.event_catalog.map((item) => `<option value="${esc(item.id)}" title="${esc(item.message)}">${esc(item.title)}</option>`).join('');
+  }
+  if (!state.event_catalog.some((item) => item.id === selectedEventType)) selectedEventType = state.event_catalog[0].id;
+  select.value = selectedEventType;
+  const toggle = $('random-toggle');
+  toggle.classList.toggle('enabled', features.random_events);
+  toggle.textContent = features.random_events ? 'خودکار: روشن' : 'خودکار: خاموش';
+  toggle.setAttribute('aria-pressed', String(features.random_events));
+  toggle.title = `هر ${features.random_event_interval_ticks} تیک • احتمال ${Math.round(features.random_event_probability * 100)}٪ • seed: ${features.random_event_seed ?? 'random'}`;
+  if (!report.world_events.length) {
+    $('world-events').innerHTML = '<div class="empty">هنوز رویدادی رخ نداده است. یک رویداد را دستی اجرا کنید یا خودکار را روشن بگذارید.</div>';
+    return;
+  }
+  $('world-events').innerHTML = report.world_events.slice().reverse().slice(0, 5).map((item) => `
+    <div class="world-event"><span>${esc(item.title)} <small>${item.source === 'manual' ? 'دستی' : 'تصادفی'}${item.affected_agents.length ? ` • اثر روی ${item.affected_agents.map((id) => esc(state.agents.find((agent) => agent.id === id)?.name || id)).join('، ')}` : ' • بدون ایجنت در محل'}</small></span><time>D${item.day} ${esc(item.time)}</time></div>`).join('');
+}
+
 function render(state) {
   latest = state;
   renderClock(state);
@@ -150,6 +187,8 @@ function render(state) {
   renderAgents(state);
   renderDialogues(state);
   renderMemories(state);
+  renderReflections(state);
+  renderAnalysis(state);
   renderEvents(state);
 }
 
@@ -178,6 +217,9 @@ async function control(action, extra = {}) {
     setConnection(true);
     if (action === 'demo') toast('دو گفتگو و یادآوری حافظه آماده است.');
     if (action === 'talk') toast('گفت‌وگو شروع شد.');
+    if (action === 'event') toast('رویداد دانشگاه اجرا شد.');
+    if (action === 'reflect') toast('بازتاب ایجنت ثبت شد.');
+    if (action === 'random_events') toast(extra.enabled ? 'رویدادهای خودکار روشن شدند.' : 'رویدادهای خودکار خاموش شدند.');
   } catch (error) {
     toast(error.message || 'درخواست انجام نشد.');
   }
@@ -188,10 +230,16 @@ $('step').addEventListener('click', () => control('step', { count: 1 }));
 $('reset').addEventListener('click', () => control('reset'));
 $('demo').addEventListener('click', () => control('demo'));
 $('talk').addEventListener('click', () => control('talk', { speaker: 'aria', listener: 'sara', topic: 'پروژه گروهی', message: 'برای پروژه با هم کار کنیم؟' }));
+$('reflect').addEventListener('click', () => control('reflect', { agent: selectedMemoryAgent }));
+$('trigger-event').addEventListener('click', () => control('event', { event: selectedEventType }));
+$('random-toggle').addEventListener('click', () => {
+  if (latest) control('random_events', { enabled: !latest.analysis.features.random_events });
+});
 $('memory-agent').addEventListener('change', (event) => {
   selectedMemoryAgent = event.target.value;
   if (latest) renderMemories(latest);
 });
+$('event-type').addEventListener('change', (event) => { selectedEventType = event.target.value; });
 
 fetchState();
 setInterval(fetchState, 1000);
