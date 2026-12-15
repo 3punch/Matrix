@@ -1,6 +1,7 @@
 """YAML-backed configuration with safe defaults for simulation and Ollama."""
 
 from dataclasses import dataclass, field, fields
+from importlib.resources import files
 from math import isfinite
 from pathlib import Path
 from typing import Any, Mapping
@@ -8,6 +9,8 @@ from urllib.parse import urlparse
 
 import yaml
 
+from agents.academics import COURSES, DEFAULT_CLASS_TIMES, parse_time
+from agents.economy import DEFAULT_PRICES, SHOP_ITEMS
 from sim.events import DEFAULT_RANDOM_EVENT_TYPES, RANDOM_EVENT_DEFINITIONS
 
 
@@ -100,6 +103,26 @@ class SimulationConfig:
     random_event_probability: float = 0.25
     random_event_seed: int | None = 42
     random_event_types: tuple[str, ...] = DEFAULT_RANDOM_EVENT_TYPES
+    social_enabled: bool = True
+    social_affinity_gain: int = 4
+    social_trust_gain: int = 2
+    social_cooldown_ticks: int = 4
+    economy_enabled: bool = True
+    economy_starting_money: int = 100
+    economy_daily_allowance: int = 0
+    economy_auto_buy: bool = False
+    economy_prices: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_PRICES))
+    academic_enabled: bool = True
+    academic_assignment_due_day: int = 2
+    academic_exam_due_day: int = 3
+    academic_assignment_target: int = 40
+    academic_exam_target: int = 70
+    academic_class_duration_minutes: int = 60
+    academic_study_gain: int = 10
+    academic_class_gain: int = 15
+    academic_assignment_gain: int = 20
+    academic_late_penalty: int = 20
+    academic_class_times: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_CLASS_TIMES))
     behavior: BehaviorConfig = field(default_factory=BehaviorConfig)
 
     def __post_init__(self) -> None:
@@ -191,6 +214,54 @@ class SimulationConfig:
         if len(set(self.random_event_types)) != len(self.random_event_types):
             raise ConfigError("random_events.types must not contain duplicate event IDs")
         object.__setattr__(self, "random_event_types", tuple(self.random_event_types))
+        if type(self.social_enabled) is not bool:
+            raise ConfigError("social.enabled must be true or false")
+        for name in ("social_affinity_gain", "social_trust_gain"):
+            value = getattr(self, name)
+            if type(value) is not int or not 0 <= value <= 100:
+                raise ConfigError(f"social.{name.removeprefix('social_')} must be an integer from 0 to 100")
+        if type(self.social_cooldown_ticks) is not int or self.social_cooldown_ticks < 0:
+            raise ConfigError("social.cooldown_ticks must be a non-negative integer")
+        if type(self.economy_enabled) is not bool:
+            raise ConfigError("economy.enabled must be true or false")
+        if type(self.economy_starting_money) is not int or self.economy_starting_money < 0:
+            raise ConfigError("economy.starting_money must be a non-negative integer")
+        if type(self.economy_daily_allowance) is not int or self.economy_daily_allowance < 0:
+            raise ConfigError("economy.daily_allowance must be a non-negative integer")
+        if type(self.economy_auto_buy) is not bool:
+            raise ConfigError("economy.auto_buy must be true or false")
+        if not isinstance(self.economy_prices, Mapping):
+            raise ConfigError("economy.prices must be a mapping of item IDs to non-negative prices")
+        if any(key not in SHOP_ITEMS for key in self.economy_prices):
+            raise ConfigError("economy.prices contains an unknown item ID")
+        if any(type(value) is not int or value < 0 for value in self.economy_prices.values()):
+            raise ConfigError("economy.prices must contain non-negative integer prices")
+        object.__setattr__(self, "economy_prices", {key: self.economy_prices.get(key, value)
+                                                    for key, value in DEFAULT_PRICES.items()})
+        if type(self.academic_enabled) is not bool:
+            raise ConfigError("academics.enabled must be true or false")
+        for name in ("academic_assignment_due_day", "academic_exam_due_day", "academic_assignment_target",
+                     "academic_exam_target", "academic_class_duration_minutes", "academic_study_gain",
+                     "academic_class_gain", "academic_assignment_gain"):
+            value = getattr(self, name)
+            if type(value) is not int or not 1 <= value <= (100 if name.endswith(("target", "gain")) else
+                                                           240 if name == "academic_class_duration_minutes" else 3650):
+                raise ConfigError(f"academics.{name.removeprefix('academic_')} must be a positive integer within range")
+        if type(self.academic_late_penalty) is not int or not 0 <= self.academic_late_penalty <= 100:
+            raise ConfigError("academics.late_penalty must be an integer from 0 to 100")
+        if self.academic_exam_due_day < self.academic_assignment_due_day:
+            raise ConfigError("academics.exam_due_day must not precede assignment_due_day")
+        if not isinstance(self.academic_class_times, Mapping) or any(key not in COURSES for key in self.academic_class_times):
+            raise ConfigError("academics.class_times must contain known course IDs")
+        class_times = {key: self.academic_class_times.get(key, value) for key, value in DEFAULT_CLASS_TIMES.items()}
+        for course, time in class_times.items():
+            try:
+                start = parse_time(time)
+            except ValueError as exc:
+                raise ConfigError(f"academics.class_times.{course} must be HH:MM (00:00–23:59)") from exc
+            if start + self.academic_class_duration_minutes > 24 * 60:
+                raise ConfigError(f"academics.class_times.{course} must finish before midnight")
+        object.__setattr__(self, "academic_class_times", class_times)
         if not isinstance(self.behavior, BehaviorConfig):
             raise ConfigError("behavior must be a BehaviorConfig")
 
@@ -222,6 +293,7 @@ def _phase_section(data: Mapping[str, Any], name: str, alias: str, allowed: set[
 
 
 def load_config(path: Path | None = None) -> SimulationConfig:
+    """Load an explicit YAML file; None keeps the backwards-compatible API defaults."""
     if path is None:
         return SimulationConfig()
     try:
@@ -229,7 +301,21 @@ def load_config(path: Path | None = None) -> SimulationConfig:
             data = yaml.safe_load(handle)
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ConfigError(f"Cannot load {path}: {exc}") from exc
+    return _config_from_data(data)
 
+
+def load_default_config() -> SimulationConfig:
+    """Load CLI defaults from package data, also when the wheel is installed elsewhere."""
+    resource = files("sim").joinpath("default_config.yaml")
+    try:
+        with resource.open("r", encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise ConfigError(f"Cannot load bundled CLI configuration: {exc}") from exc
+    return _config_from_data(data)
+
+
+def _config_from_data(data: Any) -> SimulationConfig:
     if data is None:
         data = {}
     if not isinstance(data, Mapping):
@@ -242,6 +328,11 @@ def load_config(path: Path | None = None) -> SimulationConfig:
                                   {"enabled", "interval_ticks", "min_observations", "min_importance", "window"})
     random_events = _phase_section(data, "random_events", "events",
                                    {"enabled", "interval_ticks", "probability", "seed", "types"})
+    social = _phase_section(data, "social", "relationships", {"enabled", "affinity_gain", "trust_gain", "cooldown_ticks"})
+    economy = _phase_section(data, "economy", "economics", {"enabled", "starting_money", "daily_allowance", "auto_buy", "prices"})
+    academics = _phase_section(data, "academics", "academic_goals", {"enabled", "assignment_due_day", "exam_due_day",
+                                "assignment_target", "exam_target", "class_duration_minutes", "study_gain", "class_gain",
+                                "assignment_gain", "late_penalty", "class_times"})
     behavior = _behavior_config(_section(data, "behavior"))
     defaults = SimulationConfig()
     return SimulationConfig(
@@ -279,5 +370,25 @@ def load_config(path: Path | None = None) -> SimulationConfig:
         random_event_probability=random_events.get("probability", defaults.random_event_probability),
         random_event_seed=random_events.get("seed", defaults.random_event_seed),
         random_event_types=random_events.get("types", defaults.random_event_types),
+        social_enabled=social.get("enabled", defaults.social_enabled),
+        social_affinity_gain=social.get("affinity_gain", defaults.social_affinity_gain),
+        social_trust_gain=social.get("trust_gain", defaults.social_trust_gain),
+        social_cooldown_ticks=social.get("cooldown_ticks", defaults.social_cooldown_ticks),
+        economy_enabled=economy.get("enabled", defaults.economy_enabled),
+        economy_starting_money=economy.get("starting_money", defaults.economy_starting_money),
+        economy_daily_allowance=economy.get("daily_allowance", defaults.economy_daily_allowance),
+        economy_auto_buy=economy.get("auto_buy", defaults.economy_auto_buy),
+        economy_prices=economy.get("prices", defaults.economy_prices),
+        academic_enabled=academics.get("enabled", defaults.academic_enabled),
+        academic_assignment_due_day=academics.get("assignment_due_day", defaults.academic_assignment_due_day),
+        academic_exam_due_day=academics.get("exam_due_day", defaults.academic_exam_due_day),
+        academic_assignment_target=academics.get("assignment_target", defaults.academic_assignment_target),
+        academic_exam_target=academics.get("exam_target", defaults.academic_exam_target),
+        academic_class_duration_minutes=academics.get("class_duration_minutes", defaults.academic_class_duration_minutes),
+        academic_study_gain=academics.get("study_gain", defaults.academic_study_gain),
+        academic_class_gain=academics.get("class_gain", defaults.academic_class_gain),
+        academic_assignment_gain=academics.get("assignment_gain", defaults.academic_assignment_gain),
+        academic_late_penalty=academics.get("late_penalty", defaults.academic_late_penalty),
+        academic_class_times=academics.get("class_times", defaults.academic_class_times),
         behavior=behavior,
     )

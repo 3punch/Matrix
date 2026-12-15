@@ -5,6 +5,13 @@
 زمان: روز $day، $time | تیک $tick
 مکان فعلی: $location
 نیازها (۰ تا ۱۰۰): انرژی=$energy، گرسنگی=$hunger، تمرکز=$focus، اجتماع=$social
+پول: $money | موجودی: $inventory
+روابط (affinity/trust): $relationships
+فروشگاه‌ها و قیمت‌ها: $shops
+هدف تحصیلی فعلی: $academic_goal
+پیشرفت تحصیلی: $academic_progress
+جدول کلاس‌ها: $academic_timetable
+تکلیف‌ها و امتحان‌ها: $academic_tasks
 اقدام فعلی: $current_action
 افراد اطراف: $nearby
 ایجنت‌های فعال (شناسه برای talk_to): $roster

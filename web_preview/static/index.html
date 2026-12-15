@@ -23,9 +23,9 @@
   <main class="shell">
     <section class="hero">
       <div>
-        <span class="eyebrow">LIVE SIMULATION / DAY 5</span>
+        <span class="eyebrow" id="hero-label">LIVE SIMULATION / DAY 1</span>
         <h2>یک دانشگاه زنده، در مرورگر شما.</h2>
-        <p>نقشه، نیازها، گفت‌وگو، بازتاب و رویدادهای دانشگاه را زنده ببینید؛ بدون نیاز به Ollama.</p>
+        <p>نقشه، نیازها، روابط، خرید، گفت‌وگو، بازتاب، رویدادها و اهداف تحصیلی را زنده ببینید؛ بدون نیاز به Ollama.</p>
       </div>
       <div class="clock-card" dir="ltr">
         <span>SIMULATION CLOCK</span>
@@ -41,10 +41,18 @@
         <button id="reset" class="button" type="button"><span>↺</span> ریست</button>
       </div>
       <div class="control-group">
-        <button id="talk" class="button secondary" type="button"><span>💬</span> گفت‌وگوی آریا و سارا</button>
+        <select id="speaker" aria-label="سخنگو"></select><select id="listener" aria-label="مخاطب"></select>
+        <select id="talk-tone" aria-label="لحن گفتگو"><option value="positive">مثبت</option><option value="neutral">خنثی</option><option value="negative">منفی</option></select>
+        <button id="talk" class="button secondary" type="button"><span>💬</span> گفت‌وگو</button>
         <button id="demo" class="button accent" type="button"><span>✦</span> نمایش یادآوری</button>
+        <button id="showcase" class="button accent" type="button" title="نمایش قطعی سه‌روزه با هر سه ایجنت"><span>✧</span> نمایش کامل</button>
       </div>
       <div class="status-chip" id="status-chip"><span></span><b>متوقف</b></div>
+    </section>
+
+    <section id="showcase-panel" class="panel showcase-panel" hidden aria-live="polite">
+      <div class="panel-heading"><div><h3>نمایش کامل دانشگاه</h3><p id="showcase-description">نمایش قطعی و آفلاین با سه ایجنت</p></div><span class="badge">SHOWCASE</span></div>
+      <div id="showcase-metrics" class="showcase-metrics"></div><div id="showcase-students" class="showcase-students"></div>
     </section>
 
     <div class="dashboard">
@@ -57,6 +65,18 @@
       <section class="panel agents-panel">
         <div class="panel-heading"><div><h3>ایجنت‌ها</h3><p>نیازها، موقعیت و اقدام فعلی</p></div><span class="badge" id="agent-count">2 ACTIVE</span></div>
         <div id="agents" class="agents"></div>
+      </section>
+
+      <section class="panel academic-panel">
+        <div class="panel-heading"><div><h3>اهداف و پیشرفت تحصیلی</h3><p>جدول کلاس‌ها، تکلیف، امتحان و تصمیم‌های هدفمند</p></div><span class="badge">ACADEMICS</span></div>
+        <div class="academic-controls">
+          <select id="academic-agent" aria-label="ایجنت تحصیلی"></select>
+          <select id="academic-goal" aria-label="هدف تحصیلی"></select><button id="set-goal" class="button secondary compact" type="button">ثبت هدف</button>
+          <select id="academic-course" aria-label="درس کلاس"></select><button id="attend-class" class="button compact" type="button">حضور در کلاس</button>
+          <select id="academic-task" aria-label="تکلیف یا امتحان"></select><button id="study" class="button compact" type="button">مطالعه</button><button id="submit-assignment" class="button compact" type="button">تحویل تکلیف</button><button id="take-exam" class="button compact" type="button">امتحان</button><button id="office-hours" class="button compact" type="button">مشاوره</button>
+        </div>
+        <div class="academic-grid"><div><h4>پیشرفت و هدف</h4><div id="academic-progress" class="academic-progress"></div></div><div><h4>جدول کلاس‌ها</h4><div id="academic-timetable" class="academic-list"></div></div><div><h4>تکلیف‌ها و امتحان‌ها</h4><div id="academic-tasks" class="academic-list"></div></div></div>
+        <div id="academic-history" class="academic-history"></div>
       </section>
 
       <section class="panel dialogue-panel">
@@ -79,6 +99,17 @@
         <div id="analysis" class="analysis"></div>
         <div class="event-controls"><select id="event-type" aria-label="انتخاب رویداد دانشگاه"></select><button id="trigger-event" class="button secondary compact" type="button">اجرای رویداد</button><button id="random-toggle" class="button compact" type="button">رویداد خودکار</button></div>
         <div id="world-events" class="world-events"></div>
+      </section>
+
+      <section class="panel relationships-panel">
+        <div class="panel-heading"><div><h3>روابط و اعتماد</h3><p>دیدگاه هر ایجنت نسبت به دیگران</p></div><span class="badge">SOCIAL</span></div>
+        <div id="relationships" class="relationships"></div>
+      </section>
+
+      <section class="panel economy-panel">
+        <div class="panel-heading"><div><h3>اقتصاد دانشگاه</h3><p>خرید، موجودی و تاریخچهٔ تراکنش‌ها</p></div><span class="badge">ECONOMY</span></div>
+        <div class="economy-controls"><select id="buyer" aria-label="خریدار"></select><select id="shop-item" aria-label="کالای فروشگاه"></select><input id="quantity" type="number" min="1" max="10" value="1" aria-label="تعداد خرید"><button id="buy" class="button secondary compact" type="button">خرید</button></div>
+        <div id="shop" class="shop"></div><div id="transactions" class="transactions"></div>
       </section>
 
       <section class="panel events-panel">

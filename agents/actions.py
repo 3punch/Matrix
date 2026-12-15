@@ -6,7 +6,10 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Iterable
 
+from agents.academics import CLASS_PRETRAVEL_REASON, COURSES, TASKS, normalize_course, normalize_task, normalize_task_kind
 from agents.agent import find_agent
+from agents.economy import SHOP_ITEMS, normalize_item
+from agents.social import normalize_tone
 from sim.config import BehaviorConfig
 from world.map import Position, TileKind, WorldMap
 from world.pathfind import a_star
@@ -24,6 +27,11 @@ class ActionKind(str, Enum):
     SLEEP = "sleep"
     STUDY = "study"
     TALK_TO = "talk_to"
+    BUY = "buy"
+    ATTEND_CLASS = "attend_class"
+    SUBMIT_ASSIGNMENT = "submit_assignment"
+    TAKE_EXAM = "take_exam"
+    OFFICE_HOURS = "office_hours"
 
 
 @dataclass(frozen=True)
@@ -38,18 +46,40 @@ class Action:
     agent: str | None = None
     topic: str | None = None
     message: str | None = None
+    tone: str | None = None
+    quantity: int | None = None
+    course: str | None = None
+    task: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "kind", ActionKind(self.kind))
         if type(self.duration) is not int or self.duration < 1:
             raise ValueError("action duration must be a positive integer")
         for name, limit in (("reason", 120), ("subject", 50), ("item", 50),
-                            ("agent", 50), ("topic", 80), ("message", 240)):
+                            ("agent", 50), ("topic", 80), ("message", 240), ("course", 50), ("task", 50)):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or len(value) > limit):
                 raise ValueError(f"{name} must be a string up to {limit} characters")
         if self.importance is not None and (type(self.importance) is not int or not 0 <= self.importance <= 10):
             raise ValueError("importance must be an integer from 0 to 10")
+        if self.tone is not None:
+            object.__setattr__(self, "tone", normalize_tone(self.tone))
+        if self.quantity is not None and (type(self.quantity) is not int or not 1 <= self.quantity <= 10):
+            raise ValueError("quantity must be an integer from 1 to 10")
+        if self.course is not None:
+            course = normalize_course(self.course)
+            if course is None:
+                raise ValueError("course must be a known course ID")
+            object.__setattr__(self, "course", course)
+        if self.task is not None:
+            task = normalize_task(self.task, self.course)
+            if task is None and self.course is None:
+                task = normalize_task_kind(self.task)
+            if task is None:
+                raise ValueError("task must be a known academic task ID")
+            object.__setattr__(self, "task", task)
+            if task in TASKS and self.course is not None and TASKS[task].course != self.course:
+                raise ValueError("task does not belong to course")
 
 
 DEFAULT_TARGETS = {
@@ -57,6 +87,7 @@ DEFAULT_TARGETS = {
     ActionKind.REST: "yard",
     ActionKind.SLEEP: "dorm",
     ActionKind.STUDY: "library",
+    ActionKind.OFFICE_HOURS: "office",
 }
 
 ALLOWED_KINDS = {
@@ -64,6 +95,9 @@ ALLOWED_KINDS = {
     ActionKind.REST: {TileKind.YARD},
     ActionKind.SLEEP: {TileKind.DORM},
     ActionKind.STUDY: {TileKind.LIBRARY, TileKind.CLASSROOM},
+    ActionKind.ATTEND_CLASS: {TileKind.CLASSROOM},
+    ActionKind.TAKE_EXAM: {TileKind.CLASSROOM},
+    ActionKind.OFFICE_HOURS: {TileKind.OFFICE},
 }
 
 
@@ -85,9 +119,33 @@ class ActionDispatcher:
         self.agents = list(agents) if agents is not None else []
 
     def destination(self, action: Action) -> Position | None:
-        if action.kind in (ActionKind.IDLE, ActionKind.TALK_TO):
+        if action.kind in (ActionKind.IDLE, ActionKind.TALK_TO, ActionKind.SUBMIT_ASSIGNMENT):
             return None
-        target = action.target if action.target is not None else DEFAULT_TARGETS.get(action.kind)
+        if action.kind in (ActionKind.ATTEND_CLASS, ActionKind.TAKE_EXAM):
+            course = action.course or (TASKS[action.task].course if action.task in TASKS else None)
+            if course not in COURSES:
+                return None
+            target = COURSES[course].location
+            if action.target is not None and action.target != target:
+                if not isinstance(action.target, Position):
+                    return None
+                location = self.world.location_at(action.target)
+                if location is None or location.id != target:
+                    return None
+        elif action.kind is ActionKind.BUY:
+            item_id = normalize_item(action.item)
+            if item_id is None:
+                return None
+            target = SHOP_ITEMS[item_id].location
+            if action.target is not None:
+                if isinstance(action.target, Position):
+                    location = self.world.location_at(action.target)
+                    if location is None or location.id != target:
+                        return None
+                elif action.target != target:
+                    return None
+        else:
+            target = action.target if action.target is not None else DEFAULT_TARGETS.get(action.kind)
         if isinstance(target, Position):
             position = target
         elif isinstance(target, str) and target in self.world.locations:
@@ -112,6 +170,17 @@ class ActionDispatcher:
         name = self._target_name(destination)
         if action.kind is ActionKind.MOVE_TO:
             return f"{agent.name} به سمت {name} حرکت می‌کند."
+        if action.kind is ActionKind.BUY:
+            item = SHOP_ITEMS[normalize_item(action.item)]
+            if agent.position == destination:
+                return f"{agent.name} در {name} {item.title} می‌خرد."
+            return f"{agent.name} برای خرید {item.title} به {name} می‌رود."
+        if action.kind in (ActionKind.ATTEND_CLASS, ActionKind.TAKE_EXAM, ActionKind.OFFICE_HOURS):
+            label = {ActionKind.ATTEND_CLASS: "کلاس", ActionKind.TAKE_EXAM: "امتحان",
+                     ActionKind.OFFICE_HOURS: "مشاوره"}[action.kind]
+            if agent.position == destination:
+                return f"{agent.name} در {name} برای {label} حاضر است."
+            return f"{agent.name} برای {label} به {name} می‌رود."
         if agent.position == destination:
             phrases = {
                 ActionKind.EAT: "غذا می‌خورد", ActionKind.REST: "استراحت می‌کند",
@@ -127,7 +196,9 @@ class ActionDispatcher:
         phrases = {
             ActionKind.MOVE_TO: f"به {name} رسید", ActionKind.EAT: f"در {name} غذا خورد",
             ActionKind.REST: f"در {name} استراحت کرد", ActionKind.SLEEP: f"در {name} خوابید",
-            ActionKind.STUDY: f"در {name} درس خواند",
+            ActionKind.STUDY: f"در {name} درس خواند", ActionKind.BUY: f"در {name} خرید کرد",
+            ActionKind.ATTEND_CLASS: f"در {name} در کلاس شرکت کرد",
+            ActionKind.TAKE_EXAM: f"در {name} امتحان داد", ActionKind.OFFICE_HOURS: f"در {name} مشاوره داد",
         }
         return f"{agent.name} {phrases[action.kind]}."
 
@@ -233,6 +304,9 @@ class ActionDispatcher:
         if action.kind is ActionKind.TALK_TO:
             agent.clear_action()
             return ActionResult(completed=True)
+        if action.kind is ActionKind.BUY:
+            agent.clear_action()
+            return ActionResult(completed=True)
         assert destination is not None
         message = self._completion_message(agent, action, destination)
         agent.clear_action()
@@ -279,6 +353,13 @@ class ActionDispatcher:
             return self._fail(agent, action, clock, f"مقصد اقدام {agent.name} معتبر نیست.")
 
         events: list[str] = []
+        room = None
+        if action.kind is ActionKind.MOVE_TO and action.reason == CLASS_PRETRAVEL_REASON:
+            if isinstance(action.target, str) and any(course.location == action.target for course in COURSES.values()):
+                room = action.target
+        elif action.kind in (ActionKind.ATTEND_CLASS, ActionKind.TAKE_EXAM) and action.duration == 1:
+            course = action.course or (TASKS[action.task].course if action.task in TASKS else None)
+            room = COURSES[course].location if course in COURSES else None
         if agent.path:
             for _ in range(min(self.movement_per_tick, len(agent.path))):
                 if not self.world.is_walkable(agent.path[0]):
@@ -289,6 +370,10 @@ class ActionDispatcher:
                 if not agent.path:
                     break
                 agent.position = agent.path.pop(0)
+                if room:
+                    location = self.world.location_at(agent.position)
+                    if location is not None and location.id == room:
+                        return self._complete(agent, action, clock, destination)
             if agent.path:
                 return ActionResult(events=tuple(events))
             if action.kind is ActionKind.MOVE_TO:

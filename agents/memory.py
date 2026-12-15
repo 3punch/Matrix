@@ -14,6 +14,10 @@ from pathlib import Path
 from threading import RLock
 from typing import Iterable
 
+from agents.academics import AcademicProgress
+from agents.economy import SHOP_ITEMS, Transaction
+from agents.social import Relationship
+
 
 class MemoryKind(str, Enum):
     OBSERVATION = "observation"
@@ -116,6 +120,46 @@ class MemoryStore:
             );
             CREATE INDEX IF NOT EXISTS memories_agent_tick ON memories(agent_id, tick DESC, id DESC);
             CREATE INDEX IF NOT EXISTS memories_agent_kind ON memories(agent_id, kind, id DESC);
+            CREATE TABLE IF NOT EXISTS relationships (
+                session_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                other_id TEXT NOT NULL,
+                affinity INTEGER NOT NULL CHECK (affinity BETWEEN -100 AND 100),
+                trust INTEGER NOT NULL CHECK (trust BETWEEN -100 AND 100),
+                interactions INTEGER NOT NULL CHECK (interactions >= 0),
+                last_tick INTEGER,
+                last_tone TEXT,
+                PRIMARY KEY (session_id, agent_id, other_id)
+            );
+            CREATE TABLE IF NOT EXISTS wallets (
+                session_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                money INTEGER NOT NULL CHECK (money >= 0),
+                inventory TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY (session_id, agent_id)
+            );
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                item TEXT NOT NULL,
+                quantity INTEGER NOT NULL CHECK (quantity > 0),
+                unit_price INTEGER NOT NULL CHECK (unit_price >= 0),
+                total INTEGER NOT NULL CHECK (total >= 0),
+                balance_after INTEGER NOT NULL CHECK (balance_after >= 0),
+                tick INTEGER NOT NULL,
+                day INTEGER NOT NULL,
+                time TEXT NOT NULL,
+                location TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS transactions_session_agent ON transactions(session_id, agent_id, id DESC);
+            CREATE TABLE IF NOT EXISTS academic_progress (
+                session_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                progress TEXT NOT NULL,
+                PRIMARY KEY (session_id, agent_id)
+            );
         """)
         self.connection.commit()
 
@@ -250,6 +294,140 @@ class MemoryStore:
             self.connection.execute("UPDATE memories SET embedding = ? WHERE id = ?",
                                     (json.dumps(vector), memory_id))
             self.connection.commit()
+
+    def save_relationship(self, session_id: str, agent_id: str, other_id: str, relationship: Relationship) -> None:
+        if not isinstance(agent_id, str) or not agent_id.strip() or not isinstance(other_id, str) or not other_id.strip():
+            raise ValueError("agent IDs must be non-empty strings")
+        if agent_id == other_id:
+            raise ValueError("an agent cannot have a relationship with itself")
+        if not isinstance(relationship, Relationship):
+            raise ValueError("relationship must be a Relationship")
+        with self._lock:
+            self.connection.execute(
+                """INSERT INTO relationships (session_id, agent_id, other_id, affinity, trust, interactions, last_tick, last_tone)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(session_id, agent_id, other_id) DO UPDATE SET
+                     affinity=excluded.affinity, trust=excluded.trust, interactions=excluded.interactions,
+                     last_tick=excluded.last_tick, last_tone=excluded.last_tone""",
+                (session_id, agent_id, other_id, relationship.affinity, relationship.trust,
+                 relationship.interactions, relationship.last_tick, relationship.last_tone),
+            )
+            self.connection.commit()
+
+    def load_relationships(self, agent_id: str, session_id: str) -> dict[str, Relationship]:
+        with self._lock:
+            rows = self.connection.execute(
+                "SELECT * FROM relationships WHERE session_id = ? AND agent_id = ? ORDER BY other_id",
+                (session_id, agent_id),
+            ).fetchall()
+        return {row["other_id"]: Relationship(row["affinity"], row["trust"], row["interactions"],
+                                              row["last_tick"], row["last_tone"]) for row in rows}
+
+    def save_wallet(self, session_id: str, agent_id: str, money: int, inventory: dict[str, int]) -> None:
+        if type(money) is not int or money < 0:
+            raise ValueError("money must be a non-negative integer")
+        if not isinstance(inventory, dict):
+            raise ValueError("inventory must be a mapping of known items to quantities")
+        if any(key not in SHOP_ITEMS or type(value) is not int or value < 0 for key, value in inventory.items()):
+            raise ValueError("inventory must contain known items and non-negative quantities")
+        with self._lock:
+            self.connection.execute(
+                """INSERT INTO wallets (session_id, agent_id, money, inventory) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(session_id, agent_id) DO UPDATE SET money=excluded.money, inventory=excluded.inventory""",
+                (session_id, agent_id, money, json.dumps(inventory, ensure_ascii=False)),
+            )
+            self.connection.commit()
+
+    def load_wallet(self, agent_id: str, session_id: str) -> tuple[int, dict[str, int]] | None:
+        with self._lock:
+            row = self.connection.execute("SELECT * FROM wallets WHERE session_id = ? AND agent_id = ?",
+                                          (session_id, agent_id)).fetchone()
+        if row is None:
+            return None
+        inventory = json.loads(row["inventory"])
+        if (not isinstance(inventory, dict) or
+                any(key not in SHOP_ITEMS or type(value) is not int or value < 0 for key, value in inventory.items())):
+            raise ValueError("stored inventory is invalid")
+        return row["money"], inventory
+
+    def record_purchase(self, transaction: Transaction, inventory: dict[str, int]) -> Transaction:
+        if transaction.item not in SHOP_ITEMS:
+            raise ValueError("unknown shop item")
+        if type(transaction.quantity) is not int or not 1 <= transaction.quantity <= 10:
+            raise ValueError("quantity must be an integer from 1 to 10")
+        if type(transaction.unit_price) is not int or transaction.unit_price < 0:
+            raise ValueError("unit_price must be a non-negative integer")
+        if type(transaction.total) is not int or transaction.total != transaction.unit_price * transaction.quantity:
+            raise ValueError("transaction total does not match quantity and price")
+        if type(transaction.balance_after) is not int or transaction.balance_after < 0:
+            raise ValueError("balance_after must be a non-negative integer")
+        if type(transaction.tick) is not int or transaction.tick < 0 or type(transaction.day) is not int or transaction.day < 1:
+            raise ValueError("transaction tick must be non-negative and day must be positive")
+        if not isinstance(inventory, dict) or any(key not in SHOP_ITEMS or type(value) is not int or value < 0
+                                                   for key, value in inventory.items()):
+            raise ValueError("inventory must contain known items and non-negative quantities")
+        timestamp = transaction.created_at or datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            with self.connection:
+                cursor = self.connection.execute(
+                    """INSERT INTO transactions
+                       (session_id, agent_id, item, quantity, unit_price, total, balance_after, tick, day, time, location, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (transaction.session_id, transaction.agent_id, transaction.item, transaction.quantity,
+                     transaction.unit_price, transaction.total, transaction.balance_after, transaction.tick,
+                     transaction.day, transaction.time, transaction.location, timestamp),
+                )
+                self.connection.execute(
+                    """INSERT INTO wallets (session_id, agent_id, money, inventory) VALUES (?, ?, ?, ?)
+                       ON CONFLICT(session_id, agent_id) DO UPDATE SET money=excluded.money, inventory=excluded.inventory""",
+                    (transaction.session_id, transaction.agent_id, transaction.balance_after,
+                     json.dumps(inventory, ensure_ascii=False)),
+                )
+            return replace(transaction, id=cursor.lastrowid, created_at=timestamp)
+
+    def list_transactions(self, agent_id: str | None = None, *, session_id: str | None = None,
+                          limit: int | None = None) -> list[Transaction]:
+        clauses: list[str] = []
+        values: list[object] = []
+        if agent_id is not None:
+            clauses.append("agent_id = ?")
+            values.append(agent_id)
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            values.append(session_id)
+        query = "SELECT * FROM transactions"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY id DESC"
+        if limit is not None:
+            if type(limit) is not int or limit < 0:
+                raise ValueError("limit must be non-negative")
+            query += " LIMIT ?"
+            values.append(limit)
+        with self._lock:
+            rows = self.connection.execute(query, values).fetchall()
+        return [Transaction(row["id"], row["agent_id"], row["item"], row["quantity"], row["unit_price"],
+                            row["total"], row["balance_after"], row["tick"], row["day"], row["time"],
+                            row["location"], row["session_id"], row["created_at"]) for row in rows]
+
+    def save_academic(self, session_id: str, agent_id: str, progress: AcademicProgress) -> None:
+        if not isinstance(session_id, str) or not session_id.strip() or not isinstance(agent_id, str) or not agent_id.strip():
+            raise ValueError("session and agent IDs must be non-empty strings")
+        if not isinstance(progress, AcademicProgress):
+            raise ValueError("progress must be an AcademicProgress")
+        with self._lock:
+            self.connection.execute(
+                """INSERT INTO academic_progress (session_id, agent_id, progress) VALUES (?, ?, ?)
+                   ON CONFLICT(session_id, agent_id) DO UPDATE SET progress=excluded.progress""",
+                (session_id, agent_id, json.dumps(progress.to_dict(), ensure_ascii=False)),
+            )
+            self.connection.commit()
+
+    def load_academic(self, agent_id: str, session_id: str) -> AcademicProgress | None:
+        with self._lock:
+            row = self.connection.execute("SELECT progress FROM academic_progress WHERE session_id = ? AND agent_id = ?",
+                                          (session_id, agent_id)).fetchone()
+        return AcademicProgress.from_dict(json.loads(row["progress"])) if row else None
 
     def clear(self, agent_id: str | None = None) -> None:
         with self._lock:

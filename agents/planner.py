@@ -10,9 +10,13 @@ from importlib.resources import files
 from string import Template
 from typing import TYPE_CHECKING, Any, Iterable
 
+from agents.academics import (COURSES, DEFAULT_CLASS_TIMES, TASKS, AcademicTask, course_for_agent, format_time, goal_title,
+                              normalize_course, normalize_task, normalize_task_kind, parse_time)
 from agents.actions import ALLOWED_KINDS, DEFAULT_TARGETS, Action, ActionKind
 from agents.agent import find_agent, resolve_agent_id
+from agents.economy import SHOP_ITEMS, normalize_item, shop_catalog
 from agents.memory import MemoryRecord
+from agents.social import normalize_tone
 from sim.config import BehaviorConfig
 from world.map import WorldMap
 
@@ -51,6 +55,11 @@ DEFAULT_DURATIONS = {
     ActionKind.SLEEP: 3,
     ActionKind.STUDY: 2,
     ActionKind.TALK_TO: 1,
+    ActionKind.BUY: 1,
+    ActionKind.ATTEND_CLASS: 1,
+    ActionKind.SUBMIT_ASSIGNMENT: 1,
+    ActionKind.TAKE_EXAM: 1,
+    ActionKind.OFFICE_HOURS: 1,
     ActionKind.IDLE: 1,
 }
 
@@ -60,8 +69,13 @@ ACTION_KEYS = {
     ActionKind.EAT: {"target", "item"},
     ActionKind.REST: {"target"},
     ActionKind.SLEEP: {"target"},
-    ActionKind.STUDY: {"target", "subject"},
-    ActionKind.TALK_TO: {"agent", "target", "topic", "message"},
+    ActionKind.STUDY: {"target", "subject", "course", "task"},
+    ActionKind.TALK_TO: {"agent", "target", "topic", "message", "tone"},
+    ActionKind.BUY: {"item", "quantity", "target"},
+    ActionKind.ATTEND_CLASS: {"course", "target"},
+    ActionKind.SUBMIT_ASSIGNMENT: {"course", "task"},
+    ActionKind.TAKE_EXAM: {"course", "task", "target"},
+    ActionKind.OFFICE_HOURS: {"target"},
     ActionKind.IDLE: set(),
 }
 
@@ -119,8 +133,10 @@ def _clean_json(raw: Any) -> dict[str, Any]:
 
 
 def parse_plan(raw: Any, world: WorldMap, clock: Clock | None = None,
-               behavior: BehaviorConfig | None = None, agents: Iterable[Agent] = ()) -> Action:
+               behavior: BehaviorConfig | None = None, agents: Iterable[Agent] = (), *,
+               academic_enabled: bool = True) -> Action:
     data = _clean_json(raw)
+    agents = tuple(agents)
     action_name = data.get("action")
     if not isinstance(action_name, str):
         raise PlanValidationError("action is required and must be a string")
@@ -137,7 +153,46 @@ def parse_plan(raw: Any, world: WorldMap, clock: Clock | None = None,
 
     target = data.get("target")
     agent_id = data.get("agent")
+    item = data.get("item")
+    quantity = data.get("quantity")
+    tone = data.get("tone")
+    course = data.get("course")
+    task = data.get("task")
+    if kind in (ActionKind.ATTEND_CLASS, ActionKind.SUBMIT_ASSIGNMENT, ActionKind.TAKE_EXAM, ActionKind.OFFICE_HOURS) and not academic_enabled:
+        raise PlanValidationError("academic actions are disabled")
+    if kind is ActionKind.STUDY and not academic_enabled and (course is not None or task is not None):
+        raise PlanValidationError("academic course and task fields are disabled")
+    if course is not None:
+        course = normalize_course(course)
+        if course is None:
+            raise PlanValidationError("course must be a known course ID")
+    if task is not None:
+        task = normalize_task(task, course) or (normalize_task_kind(task) if course is None else None)
+        if task is None:
+            raise PlanValidationError("task must be a known academic task ID")
+        if task in TASKS and course is not None and TASKS[task].course != course:
+            raise PlanValidationError("task does not belong to course")
+        if kind is ActionKind.SUBMIT_ASSIGNMENT and (task in TASKS and TASKS[task].kind != "assignment" or task == "exam"):
+            raise PlanValidationError("submit_assignment requires an assignment")
+        if kind is ActionKind.TAKE_EXAM and (task in TASKS and TASKS[task].kind != "exam" or task == "assignment"):
+            raise PlanValidationError("take_exam requires an exam")
+    if kind is ActionKind.BUY:
+        item = normalize_item(item)
+        if item is None:
+            raise PlanValidationError("buy requires a known item")
+        quantity = 1 if quantity is None else quantity
+        if type(quantity) is not int or not 1 <= quantity <= 10:
+            raise PlanValidationError("quantity must be an integer from 1 to 10")
+        if target is not None:
+            target = _normalize_target(target, world)
+            if target != SHOP_ITEMS[item].location:
+                raise PlanValidationError("target is not the shop for this item")
     if kind is ActionKind.TALK_TO:
+        if tone is not None:
+            try:
+                tone = normalize_tone(tone)
+            except ValueError as exc:
+                raise PlanValidationError(str(exc)) from exc
         if agent_id is None and target is None:
             raise PlanValidationError("talk_to requires agent")
         agent_id = _normalize_agent(agent_id if agent_id is not None else target, agents)
@@ -152,6 +207,9 @@ def parse_plan(raw: Any, world: WorldMap, clock: Clock | None = None,
             location = world.locations[target]
             if kind in ALLOWED_KINDS and location.kind not in ALLOWED_KINDS[kind]:
                 raise PlanValidationError("target is not valid for this action")
+            expected_course = course or (TASKS[task].course if task in TASKS else None)
+            if kind in (ActionKind.ATTEND_CLASS, ActionKind.TAKE_EXAM) and expected_course and target != COURSES[expected_course].location:
+                raise PlanValidationError("target is not the classroom for this course")
         elif kind in DEFAULT_TARGETS:
             target = DEFAULT_TARGETS[kind]
 
@@ -174,23 +232,36 @@ def parse_plan(raw: Any, world: WorldMap, clock: Clock | None = None,
             raise PlanValidationError("sleep is only allowed at night")
 
     return Action(kind, target=target, duration=duration, reason=data.get("reason"),
-                  subject=data.get("subject"), item=data.get("item"), importance=importance,
-                  agent=agent_id, topic=data.get("topic"), message=data.get("message"))
+                  subject=data.get("subject"), item=item, importance=importance,
+                  agent=agent_id, topic=data.get("topic"), message=data.get("message"),
+                  tone=tone, quantity=quantity, course=course, task=task)
 
 
 parse_action = parse_plan
 
 
 class LLMPlanner:
-    def __init__(self, client: Any, behavior: BehaviorConfig | None = None) -> None:
+    def __init__(self, client: Any, behavior: BehaviorConfig | None = None, *,
+                 prices: dict[str, int] | None = None, economy_enabled: bool = True,
+                 social_enabled: bool = True, academic_enabled: bool = True,
+                 academic_tasks: dict[str, AcademicTask] | None = None, class_times: dict[str, str] | None = None,
+                 class_duration_minutes: int = 60) -> None:
         self.client = client
         self.behavior = behavior or BehaviorConfig()
+        self.prices = prices
+        self.economy_enabled = economy_enabled
+        self.social_enabled = social_enabled
+        self.academic_enabled = academic_enabled
+        self.academic_tasks = academic_tasks if academic_tasks is not None else TASKS
+        self.class_times = class_times if class_times is not None else DEFAULT_CLASS_TIMES
+        self.class_duration_minutes = class_duration_minutes
         self.system_prompt = _template("system")
         self.plan_template = Template(_template("plan"))
 
     def render_prompt(self, agent: Agent, world: WorldMap, clock: Clock,
                       recent_events: Iterable[Any] = (), agents: Iterable[Agent] = (),
                       memories: Iterable[MemoryRecord] = ()) -> str:
+        agents = tuple(agents)
         location = world.location_at(agent.position)
         location_text = f"{location.id} ({location.name})" if location else "unknown"
         nearby: list[str] = []
@@ -214,6 +285,35 @@ class LLMPlanner:
         if not memory_lines:
             memory_lines = [f"- {text}" for text in agent.memory_stream[-3:]]
         locations = ", ".join(f"{item.id} ({item.name})" for item in world.locations.values())
+        relationships = [f"{other.id}: affinity={agent.relationships[other.id].affinity}, "
+                         f"trust={agent.relationships[other.id].trust}"
+                         for other in agents if self.social_enabled and other.id in agent.relationships]
+        inventory = ", ".join(f"{key}={value}" for key, value in agent.inventory.items()) or "خالی"
+        shops = ", ".join(f"{item['id']}@{item['location']}={item['price']}" for item in shop_catalog(self.prices)) if self.economy_enabled else "غیرفعال"
+        academic_goal = "غیرفعال"
+        academic_progress = "غیرفعال"
+        academic_timetable = "غیرفعال"
+        academic_tasks = "غیرفعال"
+        if self.academic_enabled:
+            courses = course_for_agent(agent.id)
+            academic_timetable = "; ".join(f"{course}: {self.class_times[course]}–{format_time(parse_time(self.class_times[course]) + self.class_duration_minutes)} @ {COURSES[course].location}"
+                                           for course in courses) or "هیچ کلاس ثبت‌شده‌ای"
+            academic_goal = f"{agent.academic.goal} ({goal_title(agent.academic.goal)})" if agent.academic and agent.academic.goal else "هیچ هدفی"
+            if agent.academic:
+                academic_progress = ", ".join(f"{course}={value}/100" for course, value in agent.academic.courses.items()) or "هیچ درسی"
+                if agent.id == "karimi":
+                    academic_progress += f"; teaching={agent.academic.teaching_sessions}; office={agent.academic.office_sessions}"
+            task_lines = []
+            for task in self.academic_tasks.values():
+                if task.course not in courses or agent.id == "karimi":
+                    continue
+                record = (agent.academic.assignments.get(task.id) if task.kind == "assignment" else
+                          agent.academic.exams.get(task.id)) if agent.academic else None
+                status = record.status if record else "pending"
+                readiness = (record.progress if record and task.kind == "assignment" else
+                             agent.academic.courses.get(task.course, 0) if agent.academic else 0)
+                task_lines.append(f"{task.id}: D{task.due_day} {task.due_time}, target={task.target}, readiness={readiness}, status={status}")
+            academic_tasks = "; ".join(task_lines) or "هیچ تکلیف یا امتحانی"
         return self.plan_template.substitute(
             name=agent.name,
             role=agent.role,
@@ -228,6 +328,14 @@ class LLMPlanner:
             focus=agent.needs.focus,
             social=agent.needs.social,
             current_action=agent.current_action,
+            money=agent.money if self.economy_enabled else "غیرفعال",
+            inventory=inventory if self.economy_enabled else "غیرفعال",
+            relationships=(", ".join(relationships) if relationships else "هیچ رابطه‌ای") if self.social_enabled else "غیرفعال",
+            shops=shops,
+            academic_goal=academic_goal,
+            academic_progress=academic_progress,
+            academic_timetable=academic_timetable,
+            academic_tasks=academic_tasks,
             nearby=", ".join(nearby) if nearby else "هیچ‌کس",
             roster=", ".join(roster) if roster else "هیچ‌کس",
             memories="\n".join(memory_lines) if memory_lines else "- هیچ خاطره‌ای",
@@ -273,9 +381,15 @@ class LLMPlanner:
                 request_prompt += "\nپاسخ قبلی معتبر نبود. فقط یک شیء JSON مطابق قالب برگردان."
             raw = await self._request(request_prompt)
             try:
-                action = parse_plan(raw, world, clock, self.behavior, agents)
+                action = parse_plan(raw, world, clock, self.behavior, agents, academic_enabled=self.academic_enabled)
                 if action.kind is ActionKind.TALK_TO and action.agent == agent.id:
                     raise PlanValidationError("an agent cannot talk to itself")
+                if action.kind is ActionKind.BUY and not self.economy_enabled:
+                    raise PlanValidationError("buy is disabled")
+                if action.course and action.course not in course_for_agent(agent.id):
+                    raise PlanValidationError("agent is not enrolled in this course")
+                if action.task in TASKS and (agent.id == "karimi" or TASKS[action.task].course not in course_for_agent(agent.id)):
+                    raise PlanValidationError("task does not belong to agent")
             except PlanValidationError as exc:
                 last_error = exc
                 continue

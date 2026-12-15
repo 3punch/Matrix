@@ -14,13 +14,19 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from agents.academics import (CLASS_PRETRAVEL_REASON, COURSES, GOALS, TASKS, AcademicProgress, class_window,
+                              configured_tasks, course_for_agent, deadline_minutes, format_time, goal_title,
+                              normalize_course, normalize_goal, normalize_task,
+                              normalize_task_kind, parse_time, session_key, task_for_course, task_status)
 from agents.actions import Action, ActionDispatcher, ActionKind, ActionResult
 from agents.agent import Agent, create_agents, find_agent
 from agents.behavior import RuleBasedBehavior
 from agents.dialogue import DialogueExchange, build_dialogue
+from agents.economy import SHOP_ITEMS, Transaction, normalize_item
 from agents.memory import MemoryKind, MemoryRecord, MemoryStore
 from agents.planner import LLMPlanner, PlanDecision, parse_plan
 from agents.reflection import build_reflection, reflection_tags, source_ids
+from agents.social import TONE_LABELS, Relationship
 from llm.ollama_client import OllamaClient
 from sim.analysis import SimulationAnalytics
 from sim.config import SimulationConfig
@@ -87,20 +93,35 @@ class Scheduler:
         self.agents = create_agents(self.config.agent_count, self.world)
         self.clock = Clock(self.config.start_hour, self.config.start_minute,
                            self.config.minutes_per_tick)
+        self.academic_tasks = configured_tasks(self.config.academic_assignment_due_day, self.config.academic_exam_due_day,
+                                               self.config.academic_assignment_target, self.config.academic_exam_target,
+                                               self.config.academic_class_times)
         self.events: deque[Event] = deque(maxlen=60)
         self.dialogues: deque[DialogueExchange] = deque(maxlen=30)
         self.world_events: list[WorldEvent] = []
         self.reflections: list[MemoryRecord] = []
+        self.showcase_result: dict[str, Any] | None = None
+        self.transactions: list[Transaction] = []
+        self._transaction_sequence = 0
         self._random = random.Random(self.config.random_event_seed)
         self._reflected_sources: dict[str, set[int]] = {agent.id: set() for agent in self.agents}
-        self.analytics = SimulationAnalytics(self.agents)
         self._conversation_exchanges: dict[str, DialogueExchange] = {}
-        self.behavior = RuleBasedBehavior(self.config.behavior)
+        self._social_interactions: set[tuple[str, str]] = set()
+        self._queued_purchases: dict[str, Action] = {}
+        self.behavior = RuleBasedBehavior(self.config.behavior, social_enabled=self.config.social_enabled,
+                                          academic_enabled=self.config.academic_enabled, academic_tasks=self.academic_tasks,
+                                          class_times=self.config.academic_class_times,
+                                          class_duration_minutes=self.config.academic_class_duration_minutes,
+                                          movement_per_tick=self.config.movement_per_tick)
         self.dispatcher = ActionDispatcher(self.world, self.config.behavior,
                                            self.config.movement_per_tick, self.agents)
         self.planner = planner
         if self.planner is None and self.config.llm_enabled:
-            self.planner = LLMPlanner(OllamaClient.from_config(self.config), self.config.behavior)
+            self.planner = LLMPlanner(OllamaClient.from_config(self.config), self.config.behavior,
+                                      prices=self.config.economy_prices, economy_enabled=self.config.economy_enabled,
+                                      social_enabled=self.config.social_enabled, academic_enabled=self.config.academic_enabled,
+                                      academic_tasks=self.academic_tasks, class_times=self.config.academic_class_times,
+                                      class_duration_minutes=self.config.academic_class_duration_minutes)
         self.planner_status = "enabled" if self.planner is not None else "disabled"
         self._agent_planner_status = {agent.id: self.planner_status for agent in self.agents}
         self.plan_log: deque[dict[str, Any]] = deque(maxlen=100)
@@ -127,6 +148,9 @@ class Scheduler:
                 self._memory_error = True
                 self._record("حافظهٔ SQLite در دسترس نبود؛ حافظهٔ موقت جایگزین شد.")
         self.memory = self.memory_store
+        self._initialize_social_economy()
+        self._initialize_academics()
+        self.analytics = SimulationAnalytics(self.agents)
         if self.memory_store is not None:
             session = self._memory_session()
             for agent in self.agents:
@@ -164,9 +188,320 @@ class Scheduler:
     def _memory_session(self) -> str | None:
         return self.config.memory_session if self.config.memory_session != "default" else None
 
+    def _initialize_social_economy(self) -> None:
+        if self.memory_store is not None and self.config.economy_enabled:
+            try:
+                latest = self.memory_store.list_transactions(session_id=self.config.memory_session, limit=1)
+                if latest:
+                    self._transaction_sequence = latest[0].id
+            except (OSError, sqlite3.Error):
+                if not self._memory_error:
+                    self._memory_error = True
+                    self._record("خواندن تراکنش‌ها ممکن نبود؛ شبیه‌سازی ادامه دارد.")
+        for agent in self.agents:
+            agent.money = self.config.economy_starting_money
+            agent.inventory = {}
+            agent.relationships = ({other.id: Relationship() for other in self.agents if other.id != agent.id}
+                                   if self.config.social_enabled else {})
+            if self.memory_store is None:
+                continue
+            try:
+                if self.config.social_enabled:
+                    stored = self.memory_store.load_relationships(agent.id, self.config.memory_session)
+                    for other_id, relationship in stored.items():
+                        if other_id in agent.relationships:
+                            agent.relationships[other_id] = relationship
+                if self.config.economy_enabled:
+                    wallet = self.memory_store.load_wallet(agent.id, self.config.memory_session)
+                    if wallet is not None:
+                        agent.money, agent.inventory = wallet
+                    else:
+                        self.memory_store.save_wallet(self.config.memory_session, agent.id, agent.money, agent.inventory)
+            except (OSError, sqlite3.Error, ValueError, json.JSONDecodeError):
+                if not self._memory_error:
+                    self._memory_error = True
+                    self._record("خواندن وضعیت اجتماعی یا اقتصادی ممکن نبود؛ شبیه‌سازی ادامه دارد.")
+
+    def _initialize_academics(self) -> None:
+        for agent in self.agents:
+            agent.academic = None
+            if not self.config.academic_enabled:
+                continue
+            progress = AcademicProgress.for_agent(agent.id)
+            if self.memory_store is not None:
+                try:
+                    stored = self.memory_store.load_academic(agent.id, self.config.memory_session)
+                    if stored is not None:
+                        if (set(stored.courses) - set(progress.courses) or set(stored.assignments) - set(progress.assignments)
+                                or set(stored.exams) - set(progress.exams) or
+                                (stored.goal is not None and self._goal_for_agent(agent, stored.goal) is None)):
+                            raise ValueError("stored academic state does not belong to this agent")
+                        for course, value in stored.courses.items():
+                            progress.courses[course] = value
+                        progress.assignments.update(stored.assignments)
+                        progress.exams.update(stored.exams)
+                        progress.attendance = stored.attendance
+                        progress.study_sessions = stored.study_sessions
+                        progress.teaching_sessions = stored.teaching_sessions
+                        progress.office_sessions = stored.office_sessions
+                        progress.office_days = stored.office_days
+                        progress.goal = stored.goal
+                        progress.goal_selected = stored.goal_selected
+                        progress.last_activity_tick = stored.last_activity_tick
+                    else:
+                        self.memory_store.save_academic(self.config.memory_session, agent.id, progress)
+                except (OSError, sqlite3.Error, ValueError, TypeError):
+                    if not self._memory_error:
+                        self._memory_error = True
+                        self._record("خواندن وضعیت تحصیلی ممکن نبود؛ شبیه‌سازی ادامه دارد.")
+            agent.academic = progress
+            for course in course_for_agent(agent.id):
+                agent.schedule[self.config.academic_class_times[course]] = COURSES[course].location
+            if agent.id == "karimi":
+                agent.schedule = dict(sorted(agent.schedule.items()))
+
+    def _goal_for_agent(self, agent: Agent, value: str | None) -> str | None:
+        if value is None:
+            return None
+        goal = normalize_goal(value)
+        if goal in GOALS:
+            return goal if agent.id == "karimi" else None
+        if goal in COURSES:
+            return goal if goal in course_for_agent(agent.id) else None
+        if goal in TASKS:
+            return goal if agent.id != "karimi" and TASKS[goal].course in course_for_agent(agent.id) else None
+        kind = normalize_task_kind(value)
+        if kind and agent.id != "karimi":
+            courses = course_for_agent(agent.id)
+            if len(courses) == 1:
+                return f"{courses[0]}_{kind}"
+        return None
+
+    def get_academic_progress(self, agent: Agent | str | None = None) -> AcademicProgress | None:
+        resolved = self.get_agent(agent)
+        return resolved.academic if resolved is not None and self.config.academic_enabled else None
+
+    academic_progress = get_academic_progress
+
+    def academic_goal_options(self, agent: Agent | str | None = None) -> list[dict[str, str]]:
+        resolved = self.get_agent(agent)
+        if resolved is None or not self.config.academic_enabled:
+            return []
+        options = list(GOALS) if resolved.id == "karimi" else []
+        options.extend(course_for_agent(resolved.id))
+        if resolved.id != "karimi":
+            options.extend(task.id for task in self.academic_tasks.values() if task.course in course_for_agent(resolved.id))
+        return [{"id": value, "title": goal_title(value)} for value in options]
+
+    def academic_timetable(self, agent: Agent | str | None = None) -> list[dict[str, Any]]:
+        if not self.config.academic_enabled:
+            return []
+        resolved = self.get_agent(agent) if agent is not None else None
+        if agent is not None and resolved is None:
+            return []
+        courses = course_for_agent(resolved.id) if resolved else tuple(COURSES)
+        timetable = []
+        for course in courses:
+            definition = COURSES[course]
+            start = self.config.academic_class_times[course]
+            duration = self.config.academic_class_duration_minutes
+            active = class_window(course, self.clock.day, self.clock.minute_of_day,
+                                  self.config.academic_class_times, duration)
+            timetable.append({**definition.to_dict(), "start": start,
+                              "end": format_time(parse_time(start) + duration), "duration_minutes": duration,
+                              "active": active, "attended": (session_key(course, self.clock.day) in resolved.academic.attendance
+                                                             if resolved and resolved.academic else None)})
+        return sorted(timetable, key=lambda item: (item["start"], item["id"]))
+
+    timetable = academic_timetable
+
+    def academic_task_list(self, agent: Agent | str | None = None) -> list[dict[str, Any]]:
+        if not self.config.academic_enabled:
+            return []
+        resolved = self.get_agent(agent) if agent is not None else None
+        if agent is not None and resolved is None:
+            return []
+        result = []
+        for task in self.academic_tasks.values():
+            if resolved and task.course not in course_for_agent(resolved.id):
+                continue
+            if resolved and resolved.id == "karimi":
+                continue
+            progress = None
+            if resolved and resolved.academic:
+                progress = (resolved.academic.assignments.get(task.id) if task.kind == "assignment"
+                            else resolved.academic.exams.get(task.id))
+            remaining = deadline_minutes(task, self.clock.day, self.clock.minute_of_day)
+            readiness = (progress.progress if progress and task.kind == "assignment" else
+                         resolved.academic.courses.get(task.course, 0) if resolved and resolved.academic else None)
+            data = {**task.to_dict(), "remaining_minutes": remaining, "overdue": remaining < 0,
+                    "status": task_status(task, progress, self.clock.day, self.clock.minute_of_day),
+                    "ready": readiness is not None and readiness >= task.target,
+                    "available": task.kind == "assignment" or remaining <= 0,
+                    "readiness": readiness}
+            if progress is not None:
+                data.update(progress.to_dict())
+                data["status"] = task_status(task, progress, self.clock.day, self.clock.minute_of_day)
+            result.append(data)
+        return result
+
+    def academic_state(self) -> dict[str, Any]:
+        if not self.config.academic_enabled:
+            return {"enabled": False, "timetable": [], "tasks": []}
+        return {"enabled": True, "timetable": self.academic_timetable(), "tasks": self.academic_task_list(),
+                "assignment_due_day": self.config.academic_assignment_due_day,
+                "exam_due_day": self.config.academic_exam_due_day,
+                "class_duration_minutes": self.config.academic_class_duration_minutes,
+                "late_penalty": self.config.academic_late_penalty}
+
+    def _save_academic(self, agent: Agent) -> None:
+        if self.memory_store is None or agent.academic is None:
+            return
+        try:
+            self.memory_store.save_academic(self.config.memory_session, agent.id, agent.academic)
+        except (OSError, sqlite3.Error):
+            if not self._memory_error:
+                self._memory_error = True
+                self._record("ذخیرهٔ وضعیت تحصیلی انجام نشد؛ شبیه‌سازی ادامه دارد.")
+
+    def _academic_event(self, agent: Agent, kind: str, message: str, *, course: str | None = None,
+                        task: str | None = None, value: int | None = None, late: bool = False) -> None:
+        tags = ("academic", kind, *((course,) if course else ()), *((task,) if task else ()))
+        if kind == "class":
+            tags += ("attend_class",)
+        if kind == "study":
+            tags += ("study",)
+        if kind == "assignment":
+            tags += ("submit_assignment",)
+        if kind == "exam":
+            tags += ("take_exam",)
+        importance = {"goal": 5, "study": 5, "class": 6, "assignment": 7, "exam": 8, "office_hours": 5}.get(kind, 5)
+        record = self._remember(agent, MemoryKind.PLAN if kind == "goal" else MemoryKind.OBSERVATION,
+                                message, importance=importance, tags=tags)
+        self._record(message, kind="academic", agent_id=agent.id, topic=goal_title(task or course) if task or course else "هدف تحصیلی",
+                     memory_ids=(record.id,) if record is not None else (), event_type=kind)
+        self.analytics.academic(agent.id, kind, course, task, value, self.clock, late)
+        if agent.academic is not None:
+            agent.academic.last_activity_tick = self.clock.ticks
+        self._save_academic(agent)
+        self._trigger_plan(agent)
+
+    def set_academic_goal(self, agent: Agent | str | None = None, goal: str | None = None) -> bool:
+        if (isinstance(agent, str) and goal is None and self.get_agent(agent) is None and
+                (normalize_goal(agent) is not None or normalize_task_kind(agent) is not None)):
+            goal, agent = agent, None
+        resolved = self.get_agent(agent)
+        if resolved is None or not self.config.academic_enabled or resolved.academic is None:
+            self._record("اهداف تحصیلی غیرفعال است یا ایجنت فعال نیست.", kind="academic", agent_id=resolved.id if resolved else None)
+            return False
+        if goal is None:
+            canonical = AcademicProgress.for_agent(resolved.id).goal
+            selected = False
+        else:
+            canonical = self._goal_for_agent(resolved, goal)
+            if canonical is None:
+                self._record("هدف تحصیلی معتبر برای این ایجنت نیست.", kind="academic", agent_id=resolved.id)
+                return False
+            selected = True
+        if resolved.academic.goal == canonical and resolved.academic.goal_selected == selected:
+            return True
+        resolved.academic.goal = canonical
+        resolved.academic.goal_selected = selected
+        self._academic_event(resolved, "goal", f"{resolved.name} هدف تحصیلی خود را به «{goal_title(canonical)}» تغییر داد.",
+                             course=canonical if canonical in COURSES else TASKS[canonical].course if canonical in TASKS else None,
+                             task=canonical if canonical in TASKS else None)
+        return True
+
+    set_goal = set_academic_goal
+
+    def get_relationship(self, agent: Agent | str | None, other: Agent | str) -> Relationship | None:
+        source = self.get_agent(agent)
+        target = self.get_agent(other)
+        if not self.config.social_enabled or source is None or target is None or source.id == target.id:
+            return None
+        return source.relationship(target.id)
+
+    def relationships(self, agent: Agent | str | None = None) -> dict[str, Relationship]:
+        resolved = self.get_agent(agent)
+        if not self.config.social_enabled or resolved is None:
+            return {}
+        return dict(resolved.relationships)
+
+    get_relationships = relationships
+
+    def get_wallet(self, agent: Agent | str | None = None) -> dict[str, Any] | None:
+        resolved = self.get_agent(agent)
+        if not self.config.economy_enabled or resolved is None:
+            return None
+        return {"money": resolved.money, "inventory": dict(resolved.inventory)}
+
+    wallet = get_wallet
+
+    def get_transactions(self, agent: Agent | str | None = None, *, limit: int | None = None) -> list[Transaction]:
+        resolved = self.get_agent(agent) if agent is not None else None
+        if agent is not None and resolved is None:
+            return []
+        if self.memory_store is not None:
+            try:
+                return self.memory_store.list_transactions(resolved.id if resolved else None,
+                                                           session_id=self.config.memory_session, limit=limit)
+            except (OSError, sqlite3.Error):
+                if not self._memory_error:
+                    self._memory_error = True
+                    self._record("خواندن تراکنش‌ها ممکن نبود؛ شبیه‌سازی ادامه دارد.")
+        records = [item for item in reversed(self.transactions) if resolved is None or item.agent_id == resolved.id]
+        return records if limit is None else records[:limit]
+
+    def _save_relationships(self, speaker: Agent, listener: Agent) -> None:
+        if self.memory_store is None:
+            return
+        try:
+            self.memory_store.save_relationship(self.config.memory_session, speaker.id, listener.id,
+                                                speaker.relationships[listener.id])
+            self.memory_store.save_relationship(self.config.memory_session, listener.id, speaker.id,
+                                                listener.relationships[speaker.id])
+        except (OSError, sqlite3.Error):
+            if not self._memory_error:
+                self._memory_error = True
+                self._record("ذخیرهٔ روابط انجام نشد؛ شبیه‌سازی ادامه دارد.")
+
+    def _save_wallet(self, agent: Agent) -> None:
+        if self.memory_store is None:
+            return
+        try:
+            self.memory_store.save_wallet(self.config.memory_session, agent.id, agent.money, agent.inventory)
+        except (OSError, sqlite3.Error):
+            if not self._memory_error:
+                self._memory_error = True
+                self._record("ذخیرهٔ کیف پول انجام نشد؛ شبیه‌سازی ادامه دارد.")
+
+    def _social_interaction(self, speaker: Agent, listener: Agent, tone: str) -> None:
+        if not self.config.social_enabled:
+            return
+        changed = False
+        for source, target in ((speaker, listener), (listener, speaker)):
+            relationship = source.relationships.setdefault(target.id, Relationship())
+            previous = relationship.status
+            key = (source.id, target.id)
+            changed = relationship.interact(tone, self.clock.ticks,
+                                            affinity_gain=self.config.social_affinity_gain,
+                                            trust_gain=self.config.social_trust_gain,
+                                            cooldown_ticks=self.config.social_cooldown_ticks,
+                                            apply_cooldown=key in self._social_interactions) or changed
+            self._social_interactions.add(key)
+            if relationship.status != previous and relationship.status in ("friend", "strained"):
+                self._record(f"رابطهٔ {source.name} با {target.name}: {relationship.label}.", kind="relationship",
+                             agent_id=source.id, listener_id=target.id)
+        self._save_relationships(speaker, listener)
+        self.analytics.social_interaction(speaker.id, listener.id, tone, changed)
+
     def analysis(self) -> dict[str, Any]:
         """Return run-scoped, JSON-serializable statistics (without closing memory)."""
-        return self.analytics.report(self.clock, self.config, self.agents)
+        report = self.analytics.report(self.clock, self.config, self.agents)
+        report["academic"].update(self.academic_state())
+        if self.showcase_result is not None:
+            report["showcase"] = self.showcase_result
+        return report
 
     def _remember(self, agent: Agent, kind: MemoryKind | str, content: str, *, importance: int = 3,
                   tags: tuple[str, ...] = ()) -> MemoryRecord | None:
@@ -245,6 +580,325 @@ class Scheduler:
             raise ValueError("enabled must be true or false")
         self.config = replace(self.config, random_events_enabled=enabled)
 
+    def _academic_action(self, agent: Agent, action: Action) -> tuple[Action, str | None]:
+        kind = action.kind
+        if not self.config.academic_enabled:
+            if kind is ActionKind.STUDY and action.course is None and action.task is None:
+                return action, None
+            return action, "اهداف تحصیلی غیرفعال است."
+        progress = agent.academic
+        if progress is None:
+            return action, "وضعیت تحصیلی ایجنت موجود نیست."
+        courses = course_for_agent(agent.id)
+        course = action.course
+        task = action.task
+        if kind is ActionKind.STUDY:
+            if task is None and action.subject:
+                task = normalize_task(action.subject, course)
+                if task is None and normalize_task_kind(action.subject) and course is None and len(courses) == 1:
+                    task = normalize_task(action.subject, courses[0])
+            if course is None and task in TASKS:
+                course = TASKS[task].course
+            if course is None and action.subject:
+                course = normalize_course(action.subject)
+            if course is None and task is None and not action.subject:
+                if progress.goal in COURSES:
+                    course = progress.goal
+                elif progress.goal in TASKS:
+                    task = progress.goal
+                    course = TASKS[task].course
+                elif len(courses) == 1:
+                    course = courses[0]
+            if task is not None and task not in TASKS:
+                if normalize_task_kind(task) and (course or len(courses) == 1):
+                    task = normalize_task(task, course or courses[0])
+                else:
+                    return action, "تکلیف یا امتحان معتبر نیست."
+            if task in TASKS and course is None:
+                course = TASKS[task].course
+            if task in TASKS and TASKS[task].course != course:
+                return action, "تکلیف یا امتحان متعلق به این درس نیست."
+            if course is not None and course not in courses:
+                return action, "این ایجنت در درس انتخاب‌شده ثبت‌نام نشده است."
+            if task in TASKS and agent.id == "karimi":
+                return action, "استاد تکلیف یا امتحان دانشجو ندارد."
+            if course and action.target in ("classroom_101", "classroom_102") and action.target != COURSES[course].location:
+                return action, "کلاس انتخاب‌شده متعلق به این درس نیست."
+            if task in TASKS and task not in progress.assignments and task not in progress.exams:
+                return action, "این تکلیف یا امتحان متعلق به ایجنت نیست."
+            return replace(action, course=course, task=task), None
+        if kind is ActionKind.ATTEND_CLASS:
+            if course is None:
+                active = [value for value in courses if class_window(value, self.clock.day, self.clock.minute_of_day,
+                           self.config.academic_class_times, self.config.academic_class_duration_minutes)]
+                if len(courses) == 1:
+                    course = courses[0]
+                elif len(active) == 1:
+                    course = active[0]
+                else:
+                    return action, "برای این ایجنت درس کلاس را مشخص کنید."
+            if course not in courses:
+                return action, "این ایجنت در درس انتخاب‌شده ثبت‌نام نشده است."
+            if not class_window(course, self.clock.day, self.clock.minute_of_day, self.config.academic_class_times,
+                                self.config.academic_class_duration_minutes):
+                return action, f"کلاس {COURSES[course].title} اکنون برگزار نمی‌شود؛ ساعت {self.config.academic_class_times[course]}."
+            if session_key(course, self.clock.day) in progress.attendance:
+                return action, "حضور این ایجنت در کلاس امروز قبلاً ثبت شده است."
+            target = COURSES[course].location
+            if action.target is not None and action.target != target:
+                if not isinstance(action.target, Position):
+                    return action, "مکان کلاس متعلق به این درس نیست."
+                location = self.world.location_at(action.target)
+                if location is None or location.id != target:
+                    return action, "مکان کلاس متعلق به این درس نیست."
+            return replace(action, course=course, target=target), None
+        if kind in (ActionKind.SUBMIT_ASSIGNMENT, ActionKind.TAKE_EXAM):
+            if agent.id == "karimi":
+                return action, "استاد تکلیف یا امتحان دانشجو ندارد."
+            expected = "assignment" if kind is ActionKind.SUBMIT_ASSIGNMENT else "exam"
+            if task is not None and task not in TASKS:
+                if normalize_task_kind(task) and (course or len(courses) == 1):
+                    task = normalize_task(task, course or courses[0])
+            if task is None:
+                if course is None and progress.goal in TASKS and TASKS[progress.goal].kind == expected:
+                    task = progress.goal
+                elif course or len(courses) == 1:
+                    task = f"{course or courses[0]}_{expected}"
+            if task not in self.academic_tasks:
+                return action, "تکلیف یا امتحان معتبر نیست."
+            definition = self.academic_tasks[task]
+            if definition.kind != expected:
+                return action, "نوع تکلیف یا امتحان با اقدام سازگار نیست."
+            if definition.course not in courses or (course is not None and course != definition.course):
+                return action, "این تکلیف یا امتحان متعلق به ایجنت یا درس نیست."
+            if expected == "assignment":
+                record = progress.assignments[task]
+                if record.status != "pending":
+                    return action, "این تکلیف قبلاً تحویل داده شده است."
+                if record.progress < definition.target:
+                    return action, f"پیشرفت تکلیف برای تحویل کافی نیست؛ {record.progress}/{definition.target}."
+                if action.target is not None:
+                    return action, "تحویل تکلیف نیازی به مقصد ندارد."
+                return replace(action, course=definition.course, task=task), None
+            record = progress.exams[task]
+            if record.status != "pending":
+                return action, "این امتحان قبلاً برگزار شده است."
+            if deadline_minutes(definition, self.clock.day, self.clock.minute_of_day) > 0:
+                return action, f"امتحان هنوز شروع نشده است؛ روز {definition.due_day} ساعت {definition.due_time}."
+            target = COURSES[definition.course].location
+            if action.target is not None and action.target != target:
+                if not isinstance(action.target, Position):
+                    return action, "مکان امتحان متعلق به این درس نیست."
+                location = self.world.location_at(action.target)
+                if location is None or location.id != target:
+                    return action, "مکان امتحان متعلق به این درس نیست."
+            return replace(action, course=definition.course, task=task, target=target), None
+        if kind is ActionKind.OFFICE_HOURS:
+            if agent.id != "karimi":
+                return action, "فقط استاد می‌تواند مشاوره دهد."
+            if self.clock.day in progress.office_days:
+                return action, "مشاورهٔ امروز قبلاً ثبت شده است."
+            if action.target is not None and action.target != "office":
+                if not isinstance(action.target, Position):
+                    return action, "مشاوره فقط در دفتر استاد انجام می‌شود."
+                location = self.world.location_at(action.target)
+                if location is None or location.id != "office":
+                    return action, "مشاوره فقط در دفتر استاد انجام می‌شود."
+            return replace(action, target="office"), None
+        return action, None
+
+    def _complete_academic(self, agent: Agent, action: Action) -> bool:
+        if not self.config.academic_enabled or agent.academic is None:
+            return True
+        progress = agent.academic
+        kind = action.kind
+        if kind is ActionKind.STUDY:
+            if action.course not in progress.courses:
+                return True
+            course = action.course
+            gain = progress.gain(course, self.config.academic_study_gain)
+            progress.study_sessions += 1
+            assignment = task_for_course(course, "assignment")
+            assignment_record = progress.assignments.get(assignment.id) if assignment else None
+            if (assignment_record is not None and assignment_record.status == "pending" and
+                    (action.task is None or action.task == assignment.id)):
+                assignment_record.progress = min(100, assignment_record.progress +
+                                                 (self.config.academic_assignment_gain if action.task == assignment.id
+                                                  else self.config.academic_study_gain))
+            self._academic_event(agent, "study", f"{agent.name} در {COURSES[course].title} مطالعه کرد؛ پیشرفت {progress.courses[course]}/100 (+{gain}).",
+                                 course=course, task=action.task, value=gain)
+            return True
+        if kind is ActionKind.ATTEND_CLASS:
+            course = action.course
+            if course not in progress.courses:
+                return False
+            if not class_window(course, self.clock.day, self.clock.minute_of_day,
+                                self.config.academic_class_times, self.config.academic_class_duration_minutes):
+                self._record("زمان کلاس پایان یافته است؛ حضور ثبت نشد.", kind="academic", agent_id=agent.id, event_type="class")
+                return False
+            key = session_key(course, self.clock.day)
+            if key in progress.attendance:
+                return False
+            progress.attendance.add(key)
+            gain = progress.gain(course, self.config.academic_class_gain)
+            if agent.id == "karimi":
+                progress.teaching_sessions += 1
+            role = "درس داد" if agent.id == "karimi" else "در کلاس شرکت کرد"
+            self._academic_event(agent, "class", f"{agent.name} در کلاس {COURSES[course].title} {role}؛ پیشرفت {progress.courses[course]}/100 (+{gain}).",
+                                 course=course, value=gain)
+            return True
+        if kind is ActionKind.SUBMIT_ASSIGNMENT:
+            task = self.academic_tasks[action.task]
+            record = progress.assignments[task.id]
+            if record.status != "pending":
+                return False
+            late = deadline_minutes(task, self.clock.day, self.clock.minute_of_day) < 0
+            grade = min(100, (record.progress * 100 + task.target // 2) // task.target)
+            grade = max(0, grade - (self.config.academic_late_penalty if late else 0))
+            record.status = "late" if late else "submitted"
+            record.grade = grade
+            record.submitted_tick = self.clock.ticks
+            record.late = late
+            self._academic_event(agent, "assignment", f"{agent.name} {task.title} را {'با تأخیر ' if late else ''}تحویل داد؛ نمره {grade}/100.",
+                                 course=task.course, task=task.id, value=grade, late=late)
+            if progress.goal == task.id:
+                exam = task_for_course(task.course, "exam")
+                if exam:
+                    progress.goal = exam.id
+                    self._save_academic(agent)
+            return True
+        if kind is ActionKind.TAKE_EXAM:
+            task = self.academic_tasks[action.task]
+            record = progress.exams[task.id]
+            if record.status != "pending":
+                return False
+            late = deadline_minutes(task, self.clock.day, self.clock.minute_of_day) < 0
+            score = min(100, (progress.courses[task.course] * 100 + task.target // 2) // task.target)
+            score = max(0, score - (self.config.academic_late_penalty if late else 0))
+            record.status = "late" if late else "taken"
+            record.score = score
+            record.taken_tick = self.clock.ticks
+            record.late = late
+            self._academic_event(agent, "exam", f"{agent.name} در {task.title} {'با تأخیر ' if late else ''}شرکت کرد؛ نمره {score}/100.",
+                                 course=task.course, task=task.id, value=score, late=late)
+            return True
+        if kind is ActionKind.OFFICE_HOURS:
+            if self.clock.day in progress.office_days:
+                return False
+            progress.office_days.add(self.clock.day)
+            progress.office_sessions += 1
+            self._academic_event(agent, "office_hours", f"{agent.name} امروز در دفتر استاد مشاوره داد.")
+            return True
+        return True
+
+    def study(self, agent: Agent | str | None = None, course: str | None = None, *,
+              task: str | None = None, duration: int = 2) -> bool:
+        if isinstance(agent, str) and course is None and self.get_agent(agent) is None:
+            if normalize_course(agent) or normalize_task(agent) or normalize_task_kind(agent):
+                course, agent = agent, None
+        return self.start_action(Action(ActionKind.STUDY, course=normalize_course(course) if course else None,
+                                        subject=course if course and normalize_course(course) is None else None,
+                                        task=task, duration=duration), agent)
+
+    def attend_class(self, agent: Agent | str | None = None, course: str | None = None) -> bool:
+        if isinstance(agent, str) and course is None and self.get_agent(agent) is None and normalize_course(agent):
+            course, agent = agent, None
+        return self.start_action(Action(ActionKind.ATTEND_CLASS, course=course), agent)
+
+    def submit_assignment(self, agent: Agent | str | None = None, task: str | None = None, *,
+                          course: str | None = None) -> bool:
+        if isinstance(agent, str) and task is None and self.get_agent(agent) is None:
+            if normalize_task(agent) or normalize_task_kind(agent):
+                task, agent = agent, None
+        return self.start_action(Action(ActionKind.SUBMIT_ASSIGNMENT, course=course, task=task), agent)
+
+    def take_exam(self, agent: Agent | str | None = None, task: str | None = None, *, course: str | None = None) -> bool:
+        if isinstance(agent, str) and task is None and self.get_agent(agent) is None:
+            if normalize_task(agent) or normalize_task_kind(agent):
+                task, agent = agent, None
+        return self.start_action(Action(ActionKind.TAKE_EXAM, course=course, task=task), agent)
+
+    def office_hours(self, agent: Agent | str | None = "karimi") -> bool:
+        return self.start_action(Action(ActionKind.OFFICE_HOURS), agent)
+
+    def _purchase_error(self, agent: Agent, action: Action) -> str | None:
+        if not self.config.economy_enabled:
+            return "اقتصاد غیرفعال است."
+        item_id = normalize_item(action.item)
+        if item_id is None:
+            return "کالای خرید معتبر نیست."
+        quantity = action.quantity if action.quantity is not None else 1
+        if type(quantity) is not int or not 1 <= quantity <= 10:
+            return "تعداد خرید باید بین ۱ تا ۱۰ باشد."
+        if action.target is not None:
+            if isinstance(action.target, Position):
+                location = self.world.location_at(action.target)
+                if location is None or location.id != SHOP_ITEMS[item_id].location:
+                    return "این کالا در مکان انتخاب‌شده فروخته نمی‌شود."
+            elif action.target != SHOP_ITEMS[item_id].location:
+                return "این کالا در مکان انتخاب‌شده فروخته نمی‌شود."
+        total = self.config.economy_prices[item_id] * quantity
+        if agent.money < total:
+            return f"پول {agent.name} برای خرید کافی نیست."
+        return None
+
+    def buy(self, agent: Agent | str | None = None, item: str | None = None, *, quantity: int = 1) -> bool:
+        if item is None and isinstance(agent, str) and normalize_item(agent) is not None:
+            item, agent = agent, None
+        resolved = self.get_agent(agent)
+        if resolved is None:
+            self._record("ایجنت موردنظر برای خرید فعال نیست.")
+            return False
+        item_id = normalize_item(item)
+        if item_id is None:
+            self._record("کالای خرید معتبر نیست.", agent_id=resolved.id)
+            return False
+        if type(quantity) is not int or not 1 <= quantity <= 10:
+            self._record("تعداد خرید باید بین ۱ تا ۱۰ باشد.", agent_id=resolved.id)
+            return False
+        return self.start_action(Action(ActionKind.BUY, item=item_id, quantity=quantity), resolved)
+
+    purchase = buy
+
+    def _complete_purchase(self, agent: Agent, action: Action) -> bool:
+        error = self._purchase_error(agent, action)
+        if error:
+            self._record(error, kind="purchase", agent_id=agent.id)
+            return False
+        item_id = normalize_item(action.item)
+        assert item_id is not None
+        item = SHOP_ITEMS[item_id]
+        quantity = action.quantity if action.quantity is not None else 1
+        price = self.config.economy_prices[item_id]
+        total = price * quantity
+        agent.money -= total
+        agent.inventory[item_id] = agent.inventory.get(item_id, 0) + quantity
+        for _ in range(quantity):
+            agent.needs.apply_effects(item.effects)
+        if item_id == "food":
+            agent.cooldowns[ActionKind.EAT.value] = self.clock.ticks + self.config.behavior.cooldown_ticks
+        self._transaction_sequence += 1
+        transaction = Transaction(self._transaction_sequence, agent.id, item_id, quantity, price, total,
+                                  agent.money, self.clock.ticks, self.clock.day, self.clock.time,
+                                  item.location, self.config.memory_session)
+        if self.memory_store is not None:
+            try:
+                transaction = self.memory_store.record_purchase(transaction, agent.inventory)
+                self._transaction_sequence = max(self._transaction_sequence, transaction.id)
+            except (OSError, sqlite3.Error):
+                if not self._memory_error:
+                    self._memory_error = True
+                    self._record("ذخیرهٔ خرید انجام نشد؛ خرید در حافظهٔ جاری ثبت شد.")
+        self.transactions.append(transaction)
+        self.analytics.purchase(transaction)
+        content = f"{agent.name} {quantity} {item.title} به قیمت {total} خرید؛ موجودی {agent.money}."
+        record = self._remember(agent, MemoryKind.OBSERVATION, content, importance=5,
+                                tags=("purchase", item_id, "economy", item.location))
+        self._record(content, kind="purchase", agent_id=agent.id, topic=item.title,
+                     memory_ids=(record.id,) if record is not None else ())
+        self._trigger_plan(agent)
+        return True
+
     def trigger_event(self, event_type: str, *, source: str = "manual") -> WorldEvent:
         """Announce an event globally; apply its effects only to agents in its locations."""
         if not isinstance(event_type, str) or event_type not in RANDOM_EVENT_DEFINITIONS:
@@ -308,6 +962,11 @@ class Scheduler:
         content = f"برنامه روز {self.clock.day}: {agent.long_term_goal or agent.role}"
         if schedule:
             content += f"؛ برنامه: {schedule}"
+        if agent.academic:
+            content += f"؛ هدف تحصیلی: {goal_title(agent.academic.goal)}"
+            for task in self.academic_task_list(agent):
+                if task["due_day"] == self.clock.day and task["status"] == "pending":
+                    content += f"؛ امروز {task['title']} ساعت {task['due_time']}"
         self._remember(agent, MemoryKind.PLAN, content, importance=5, tags=("daily", agent.id))
 
     def _remember_plan(self, agent: Agent, action: Action, source: str) -> None:
@@ -326,14 +985,21 @@ class Scheduler:
             details.append(f"دربارهٔ {action.topic}")
         if action.subject:
             details.append(action.subject)
+        if action.course:
+            details.append(action.course)
+        if action.task:
+            details.append(action.task)
         if action.item:
             details.append(action.item)
+        if action.quantity is not None:
+            details.append(f"تعداد {action.quantity}")
         if action.reason:
             details.append(action.reason)
         content = f"برنامه {agent.name}: {'؛ '.join(details)}"
         importance = action.importance if action.importance is not None else (7 if action.kind is ActionKind.TALK_TO else 4)
         tags = (source, action.kind.value, *( (action.agent,) if action.agent else () ),
-                *((action.topic,) if action.topic else ()))
+                *((action.topic,) if action.topic else ()), *((action.course,) if action.course else ()),
+                *((action.task,) if action.task else ()))
         self._remember(agent, MemoryKind.PLAN, content, importance=importance, tags=tags)
 
     def start_action(self, action: Action, agent: Agent | str | None = None, *, source: str = "manual") -> bool:
@@ -341,9 +1007,69 @@ class Scheduler:
         if resolved is None:
             self._record("ایجنت موردنظر برای اقدام فعال نیست.")
             return False
-        if resolved.conversation_partner:
+        if resolved.conversation_partner and action.kind is not ActionKind.BUY:
             self._record(f"{resolved.name} اکنون در گفت‌وگو است.")
             return False
+        if (resolved.active_action is not None and resolved.active_action.kind is ActionKind.TALK_TO and
+                action.kind in (ActionKind.STUDY, ActionKind.ATTEND_CLASS, ActionKind.SUBMIT_ASSIGNMENT,
+                                ActionKind.TAKE_EXAM, ActionKind.OFFICE_HOURS)):
+            self._record(f"{resolved.name} اکنون در گفت‌وگو است.")
+            return False
+        if action.kind in (ActionKind.STUDY, ActionKind.ATTEND_CLASS, ActionKind.SUBMIT_ASSIGNMENT,
+                           ActionKind.TAKE_EXAM, ActionKind.OFFICE_HOURS):
+            action, error = self._academic_action(resolved, action)
+            if error:
+                self._record(error, kind="academic", agent_id=resolved.id, event_type=action.kind.value)
+                self.analytics.action(resolved.id, action.kind.value, "failed")
+                return False
+        if action.kind is ActionKind.SUBMIT_ASSIGNMENT:
+            resolved.clear_action()
+            self.analytics.action(resolved.id, action.kind.value, "started")
+            self._remember_plan(resolved, action, source)
+            if not self._complete_academic(resolved, action):
+                self.analytics.action(resolved.id, action.kind.value, "failed")
+                return False
+            resolved.last_completed_action = action.kind.value
+            self.analytics.action(resolved.id, action.kind.value, "completed")
+            return True
+        if action.kind in (ActionKind.ATTEND_CLASS, ActionKind.TAKE_EXAM, ActionKind.OFFICE_HOURS) and action.duration == 1:
+            location = self.world.location_at(resolved.position)
+            expected = COURSES[action.course].location if action.course in COURSES else "office"
+            if location is not None and location.id == expected:
+                resolved.clear_action()
+                self.analytics.action(resolved.id, action.kind.value, "started")
+                self._remember_plan(resolved, action, source)
+                if not self._complete_academic(resolved, action):
+                    self.analytics.action(resolved.id, action.kind.value, "failed")
+                    return False
+                resolved.last_completed_action = action.kind.value
+                resolved.cooldowns[action.kind.value] = self.clock.ticks + self.config.behavior.cooldown_ticks
+                self.analytics.action(resolved.id, action.kind.value, "completed")
+                if source == "rule" and action.kind is ActionKind.ATTEND_CLASS:
+                    following = self.behavior._academic_action(resolved, self.world, self.clock)
+                    if (following is not None and following.kind is ActionKind.MOVE_TO and
+                            following.reason == CLASS_PRETRAVEL_REASON):
+                        self.start_action(following, resolved, source="rule")
+                return True
+        if action.kind is ActionKind.BUY:
+            item_id = normalize_item(action.item)
+            if item_id is not None:
+                action = replace(action, item=item_id, quantity=action.quantity if action.quantity is not None else 1)
+            error = self._purchase_error(resolved, action)
+            if error:
+                self._record(error, kind="purchase", agent_id=resolved.id)
+                self.analytics.action(resolved.id, action.kind.value, "failed")
+                return False
+            assert item_id is not None
+            if action.target is None or isinstance(action.target, Position):
+                action = replace(action, target=SHOP_ITEMS[item_id].location)
+            if (resolved.conversation_partner or
+                    (resolved.active_action is not None and resolved.active_action.kind is ActionKind.TALK_TO)):
+                self._queued_purchases[resolved.id] = action
+                self._record(f"خرید {SHOP_ITEMS[item_id].title} برای {resolved.name} پس از پایان گفتگو در صف است.",
+                             kind="purchase", agent_id=resolved.id)
+                return True
+            self._queued_purchases.pop(resolved.id, None)
         if action.kind is ActionKind.TALK_TO:
             target_value = action.agent if action.agent is not None else action.target
             if isinstance(target_value, str):
@@ -352,8 +1078,23 @@ class Scheduler:
                     action = replace(action, agent=target.id, target=None)
         if resolved.active_action is not None and resolved.active_action.kind is ActionKind.TALK_TO:
             self._release_conversation(resolved)
+        if action.kind is not ActionKind.BUY:
+            self._queued_purchases.pop(resolved.id, None)
         if action.kind is not ActionKind.IDLE:
             self._llm_idle_until.pop(resolved.id, None)
+        if action.kind is ActionKind.BUY and action.duration == 1:
+            location = self.world.location_at(resolved.position)
+            if location is not None and location.id == SHOP_ITEMS[item_id].location:
+                resolved.clear_action()
+                self.analytics.action(resolved.id, action.kind.value, "started")
+                self._remember_plan(resolved, action, source)
+                if not self._complete_purchase(resolved, action):
+                    self.analytics.action(resolved.id, action.kind.value, "failed")
+                    return False
+                resolved.last_completed_action = action.kind.value
+                resolved.cooldowns[action.kind.value] = self.clock.ticks + self.config.behavior.cooldown_ticks
+                self.analytics.action(resolved.id, action.kind.value, "completed")
+                return True
         result = self.dispatcher.start(resolved, action, self.clock)
         self._record_result(result)
         if not result.succeeded:
@@ -367,7 +1108,7 @@ class Scheduler:
 
     def talk_to(self, speaker: Agent | str | None = None, listener: Agent | str | None = None, *,
                 topic: str | None = None, message: str | None = None, duration: int = 1,
-                importance: int | None = None) -> bool:
+                importance: int | None = None, tone: str | None = None) -> bool:
         if listener is None and speaker is not None:
             speaker, listener = self.agent, speaker
         if listener is None:
@@ -378,7 +1119,7 @@ class Scheduler:
             self._record("ایجنت سخنگو یا مخاطب در شبیه‌سازی فعال نیست.")
             return False
         return self.start_action(Action(ActionKind.TALK_TO, agent=target.id, topic=topic,
-                                       message=message, duration=duration, importance=importance), source)
+                                       message=message, duration=duration, importance=importance, tone=tone), source)
 
     converse = talk_to
 
@@ -393,10 +1134,11 @@ class Scheduler:
         limit = max(6, self.config.memory_retrieval_limit)
         speaker_memories = self.retrieve_memories(speaker, topic, limit=limit, kind=MemoryKind.OBSERVATION)
         listener_memories = self.retrieve_memories(listener, topic, limit=limit, kind=MemoryKind.OBSERVATION)
-        exchange = build_dialogue(speaker, listener, topic, speaker_memories, listener_memories, action.message)
+        exchange = build_dialogue(speaker, listener, topic, speaker_memories, listener_memories, action.message, action.tone)
         self._conversation_exchanges[speaker.id] = exchange
         self.dialogues.append(exchange)
         self.analytics.dialogue(speaker.id, listener.id)
+        self._social_interaction(speaker, listener, exchange.tone)
         listener.conversation_partner = speaker.id
         if listener.active_action is None:
             listener.current_action = "talk_to"
@@ -405,11 +1147,14 @@ class Scheduler:
             participant.cooldowns[ActionKind.TALK_TO.value] = self.clock.ticks + self.config.behavior.conversation_cooldown_ticks
         content = (f"گفت‌وگو {speaker.name} و {listener.name} دربارهٔ {exchange.topic}: "
                    f"{speaker.name}: {exchange.speaker_line} | {listener.name}: {exchange.listener_line}")
+        if exchange.tone != "positive":
+            content += f" | لحن: {TONE_LABELS[exchange.tone]}"
         importance = action.importance if action.importance is not None else 7
         for participant in (speaker, listener):
             self._remember(participant, MemoryKind.OBSERVATION, content, importance=importance,
-                           tags=("conversation", speaker.id, listener.id, exchange.topic))
-        self._record(f"گفت‌وگو دربارهٔ {exchange.topic}: {speaker.name} و {listener.name}.", kind="conversation",
+                           tags=("conversation", speaker.id, listener.id, exchange.topic, exchange.tone))
+        self._record(f"گفت‌وگو دربارهٔ {exchange.topic}: {speaker.name} و {listener.name}." +
+                     (f" لحن: {exchange.tone}." if exchange.tone != "positive" else ""), kind="conversation",
                      agent_id=speaker.id, listener_id=listener.id, topic=exchange.topic)
         self._record(f"{speaker.name} → {listener.name}: {exchange.speaker_line}", kind="dialogue",
                      agent_id=speaker.id, listener_id=listener.id, topic=exchange.topic,
@@ -444,8 +1189,15 @@ class Scheduler:
         for agent in self.agents:
             self._daily_plan(agent)
             self._update_needs(agent)
-            if self.clock.day != previous_day and self.config.llm_plan_on_events:
-                self._trigger_plan(agent)
+            if self.clock.day != previous_day:
+                if self.config.economy_enabled and self.config.economy_daily_allowance:
+                    agent.money += self.config.economy_daily_allowance
+                    self._save_wallet(agent)
+                    self.analytics.allowance(agent.id, self.config.economy_daily_allowance)
+                    self._record(f"{agent.name} کمک‌هزینهٔ روزانهٔ {self.config.economy_daily_allowance} دریافت کرد.",
+                                 kind="economy", agent_id=agent.id)
+                if self.config.llm_plan_on_events:
+                    self._trigger_plan(agent)
         self._random_tick()
 
     def _plan_due(self, agent: Agent) -> bool:
@@ -456,7 +1208,8 @@ class Scheduler:
     def _request(self, agent: Agent, reason: str) -> PlanRequest:
         recent = tuple(self.events)
         relevant = [event.message for event in recent[-3:] if not event.message.startswith(("LLM", "Ollama"))]
-        query = " ".join([agent.long_term_goal, agent.current_action, *relevant])
+        query = " ".join([agent.long_term_goal, goal_title(agent.academic.goal) if agent.academic else "",
+                          agent.current_action, *relevant])
         memories = self.retrieve_memories(agent, query)
         if self.memory_store is not None:
             try:
@@ -485,7 +1238,8 @@ class Scheduler:
                     kwargs["memories"] = request.memories
                 decision = await self.planner.plan(request.agent, self.world, request.clock, request.events, **kwargs)
             if isinstance(decision, (dict, str)):
-                action = parse_plan(decision, self.world, request.clock, self.config.behavior, request.agents)
+                action = parse_plan(decision, self.world, request.clock, self.config.behavior, request.agents,
+                                    academic_enabled=self.config.academic_enabled)
                 raw = decision if isinstance(decision, str) else json.dumps(decision, ensure_ascii=False)
                 decision = PlanDecision(action=action, raw=raw, model=getattr(self.planner, "model", None),
                                         tick=request.clock.ticks)
@@ -538,7 +1292,7 @@ class Scheduler:
 
     def _action_dict(self, action: Action) -> dict[str, Any]:
         data: dict[str, Any] = {"action": action.kind.value, "duration": action.duration}
-        for name in ("target", "reason", "subject", "item", "importance", "agent", "topic", "message"):
+        for name in ("target", "reason", "subject", "item", "importance", "agent", "topic", "message", "tone", "quantity", "course", "task"):
             value = getattr(action, name)
             if value is not None:
                 if isinstance(value, Position):
@@ -635,13 +1389,26 @@ class Scheduler:
         self._plan_reasons[agent.id] = "event"
         self._next_plan_tick[agent.id] = min(self._next_plan_tick.get(agent.id, 1), self.clock.ticks + 1)
 
+    def _start_queued_purchase(self, agent: Agent) -> None:
+        action = self._queued_purchases.get(agent.id)
+        if action is None or agent.conversation_partner or agent.active_action is not None:
+            return
+        self._queued_purchases.pop(agent.id, None)
+        self.start_action(action, agent)
+
     def _process_agent(self, agent: Agent) -> None:
         if agent.conversation_partner:
             return
         if agent.active_action is None:
+            self._start_queued_purchase(agent)
+        if agent.active_action is None:
             self._apply_pending(agent)
         if agent.active_action is None and self.clock.ticks >= self._llm_idle_until.get(agent.id, 0):
             action = self.behavior.choose_action(agent, self.world, self.clock, self.agents)
+            if (action is not None and action.kind is ActionKind.EAT and self.config.economy_enabled
+                    and self.config.economy_auto_buy and agent.money >= self.config.economy_prices["food"]
+                    and self.clock.ticks >= agent.cooldowns.get(ActionKind.BUY.value, 0)):
+                action = Action(ActionKind.BUY, item="food", quantity=1)
             if action is not None:
                 self.start_action(action, agent, source="rule")
         if agent.active_action is not None:
@@ -652,7 +1419,18 @@ class Scheduler:
                     self._begin_conversation(agent, action)
             self._record_result(result)
             if result.completed:
-                if result.succeeded:
+                if result.succeeded and action.kind is ActionKind.BUY:
+                    if self._complete_purchase(agent, action):
+                        self.analytics.action(agent.id, action.kind.value, "completed")
+                    else:
+                        self.analytics.action(agent.id, action.kind.value, "failed")
+                elif result.succeeded and action.kind in (ActionKind.STUDY, ActionKind.ATTEND_CLASS,
+                                                          ActionKind.TAKE_EXAM, ActionKind.OFFICE_HOURS):
+                    if self._complete_academic(agent, action):
+                        self.analytics.action(agent.id, action.kind.value, "completed")
+                    else:
+                        self.analytics.action(agent.id, action.kind.value, "failed")
+                elif result.succeeded:
                     self.analytics.action(agent.id, action.kind.value, "completed")
                 else:
                     self.analytics.action(agent.id, action.kind.value, "failed")
@@ -663,11 +1441,24 @@ class Scheduler:
                         listener = self.get_agent(exchange.listener_id)
                         if listener is not None:
                             self._trigger_plan(listener)
-                elif result.succeeded and action.kind is not ActionKind.IDLE:
-                    message = result.events[-1] if result.events else f"{agent.name} اقدام {action.kind.value} را انجام داد."
-                    importance = 5 if action.kind is ActionKind.STUDY else 3
-                    self._remember(agent, MemoryKind.OBSERVATION, message, importance=importance,
-                                   tags=(action.kind.value, "completed"))
+                            self._start_queued_purchase(listener)
+                    self._start_queued_purchase(agent)
+                elif result.succeeded and action.kind not in (ActionKind.IDLE, ActionKind.BUY):
+                    academic_action = (action.kind in (ActionKind.ATTEND_CLASS, ActionKind.TAKE_EXAM, ActionKind.OFFICE_HOURS)
+                                       or (action.kind is ActionKind.STUDY and action.course is not None))
+                    if not self.config.academic_enabled or not academic_action:
+                        message = result.events[-1] if result.events else f"{agent.name} اقدام {action.kind.value} را انجام داد."
+                        importance = 5 if action.kind is ActionKind.STUDY else 3
+                        self._remember(agent, MemoryKind.OBSERVATION, message, importance=importance,
+                                       tags=(action.kind.value, "completed"))
+                if (result.succeeded and action.kind is ActionKind.MOVE_TO and agent.active_action is None and
+                        self.config.academic_enabled):
+                    following = self.behavior.choose_action(agent, self.world, self.clock, self.agents)
+                    if (following is not None and following.kind in (ActionKind.ATTEND_CLASS, ActionKind.TAKE_EXAM) and
+                            following.course in COURSES):
+                        location = self.world.location_at(agent.position)
+                        if location is not None and location.id == COURSES[following.course].location:
+                            self.start_action(following, agent, source="rule")
                 if result.succeeded and action.kind is not ActionKind.IDLE:
                     self._trigger_plan(agent)
 

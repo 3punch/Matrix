@@ -57,10 +57,23 @@ def build_reflection(agent: Agent, observations: Iterable[MemoryRecord]) -> str:
     studies = [record for record in records if "study" in record.tags]
     care = [record for record in records if any(tag in record.tags for tag in ("eat", "rest", "sleep"))]
     movement = [record for record in records if "move_to" in record.tags]
+    purchases = [record for record in records if "purchase" in record.tags]
+    academics = [record for record in records if "academic" in record.tags]
     insights: list[str] = []
     for insight in (_conversation_text(agent, conversations), _event_text(events)):
         if insight:
             insights.append(insight)
+    if len(insights) < 2 and academics:
+        if any("exam" in record.tags for record in academics):
+            insights.append("نتیجهٔ امتحان نشان می‌دهد برای آمادگی بهتر باید مطالعهٔ منظم را ادامه دهم")
+        elif any("assignment" in record.tags for record in academics):
+            insights.append("تحویل تکلیف و پیشرفت آن به برنامه‌ریزی برای موعدهای بعدی کمک می‌کند")
+        elif any("class" in record.tags for record in academics):
+            insights.append("حضور در کلاس می‌تواند پیشرفت تحصیلی و آمادگی برای تکلیف‌ها را بیشتر کند")
+        elif agent.id == "karimi" and any("office_hours" in record.tags for record in academics):
+            insights.append("مشاورهٔ منظم می‌تواند به دانشجویان در پیشرفت تحصیلی کمک کند")
+        else:
+            insights.append("مطالعهٔ هدفمند می‌تواند پیشرفت تحصیلی من را بهتر کند")
     if len(insights) < 2 and studies:
         if agent.long_term_goal:
             insights.append(f"مطالعهٔ منظم می‌تواند برای هدف «{agent.long_term_goal}» کمک کند")
@@ -70,6 +83,8 @@ def build_reflection(agent: Agent, observations: Iterable[MemoryRecord]) -> str:
         insights.append("توجه به انرژی و تغذیه به ادامهٔ فعالیت‌های روزانه کمک می‌کند")
     if len(insights) < 2 and movement:
         insights.append("حرکت بین مکان‌ها بخشی از برنامهٔ روزانهٔ من است")
+    if len(insights) < 2 and purchases:
+        insights.append("خریدهای برنامه‌ریزی‌شده می‌توانند نیازهای روزانهٔ من را بهتر مدیریت کنند")
     if not insights:
         if agent.long_term_goal:
             insights.append(f"از تجربه‌های اخیر می‌توانم برای هدف «{agent.long_term_goal}» بهتر برنامه‌ریزی کنم")
@@ -84,6 +99,7 @@ def reflection_tags(records: Iterable[MemoryRecord], mode: str) -> tuple[str, ..
     for record in records:
         tags.append(f"{SOURCE_TAG}{record.id}")
         for tag in record.tags:
-            if tag in {"conversation", "random_event", "study", "eat", "rest", "sleep", "move_to"} and tag not in tags:
+            if tag in {"conversation", "random_event", "study", "eat", "rest", "sleep", "move_to", "purchase", "academic",
+                       "attend_class", "submit_assignment", "take_exam", "office_hours", "goal"} and tag not in tags:
                 tags.append(tag)
     return tuple(tags)
