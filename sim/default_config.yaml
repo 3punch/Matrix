@@ -1,0 +1,8 @@
+# CLI defaults bundled with installed wheels. The editable root config.yaml is
+# a fully commented copy; unspecified settings inherit SimulationConfig defaults.
+agents:
+  count: 2
+memory:
+  path: data/memories.sqlite3
+llm:
+  enabled: true

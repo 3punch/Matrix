@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Iterable
 
+from agents.academics import AcademicProgress
+from agents.social import Relationship
 from world.map import Position, WorldMap
 
 if TYPE_CHECKING:
@@ -66,6 +68,20 @@ class Agent:
     cooldowns: dict[str, int] = field(default_factory=dict)
     last_completed_action: str | None = None
     conversation_partner: str | None = None
+    money: int = 100
+    inventory: dict[str, int] = field(default_factory=dict)
+    relationships: dict[str, Relationship] = field(default_factory=dict)
+    academic: AcademicProgress | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.money) is not int or self.money < 0:
+            raise ValueError("money must be a non-negative integer")
+        if any(type(value) is not int or value < 0 for value in self.inventory.values()):
+            raise ValueError("inventory quantities must be non-negative integers")
+        if any(not isinstance(value, Relationship) for value in self.relationships.values()):
+            raise ValueError("relationships must contain Relationship values")
+        if self.academic is not None and not isinstance(self.academic, AcademicProgress):
+            raise ValueError("academic must be an AcademicProgress or None")
 
     @property
     def marker(self) -> str:
@@ -83,6 +99,9 @@ class Agent:
             self.memory_stream.append(content)
         if len(self.memory_stream) > limit:
             del self.memory_stream[:-limit]
+
+    def relationship(self, agent_id: str) -> Relationship | None:
+        return self.relationships.get(agent_id)
 
 
 def create_aria(world: WorldMap) -> Agent:

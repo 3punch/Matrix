@@ -8,6 +8,7 @@ from typing import Iterable
 
 from agents.agent import Agent
 from agents.memory import MemoryRecord
+from agents.social import normalize_tone
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,7 @@ class DialogueExchange:
     speaker_line: str
     listener_line: str
     memory_ids: tuple[int, ...] = ()
+    tone: str = "positive"
 
 
 def _clean(text: str, limit: int = 180) -> str:
@@ -60,16 +62,35 @@ def _hint_excerpt(memory: MemoryRecord, listener: Agent) -> str:
 def build_dialogue(speaker: Agent, listener: Agent, topic: str | None = None,
                    speaker_memories: Iterable[MemoryRecord] = (),
                    listener_memories: Iterable[MemoryRecord] = (),
-                   message: str | None = None) -> DialogueExchange:
+                   message: str | None = None, tone: str | None = None) -> DialogueExchange:
+    tone = normalize_tone(tone)
     topic = _topic(speaker, listener, topic)
     speaker_hint = _memory_hint(speaker_memories, topic)
     listener_hint = _memory_hint(listener_memories, topic)
+    speaker_relationship = speaker.relationship(listener.id)
+    listener_relationship = listener.relationship(speaker.id)
 
     if message:
         speaker_line = _clean(message, 220)
+    elif tone == "negative":
+        if speaker_hint:
+            excerpt = _hint_excerpt(speaker_hint, listener)
+            speaker_line = f"یادم هست، {listener.name} گفت: «{excerpt}»؛ دربارهٔ {topic} اختلاف دارم."
+        else:
+            speaker_line = f"{listener.name}، دربارهٔ {topic} با تو اختلاف دارم."
+    elif tone == "neutral":
+        if speaker_hint:
+            excerpt = _hint_excerpt(speaker_hint, listener)
+            speaker_line = f"یادم هست، {listener.name} گفت: «{excerpt}»؛ دربارهٔ {topic} فقط اطلاع می‌خواهم."
+        else:
+            speaker_line = f"{listener.name}، فقط می‌خواهم دربارهٔ {topic} اطلاع بگیرم."
     elif speaker_hint:
         excerpt = _hint_excerpt(speaker_hint, listener)
         speaker_line = f"یادم هست، {listener.name} گفت: «{excerpt}»؛ دربارهٔ {topic} ادامه بدهیم؟"
+    elif speaker_relationship is not None and speaker_relationship.status == "friend":
+        speaker_line = f"{listener.name}، از همراهی تو خوشحالم؛ دربارهٔ {topic} با هم صحبت کنیم؟"
+    elif speaker_relationship is not None and speaker_relationship.status == "strained":
+        speaker_line = f"{listener.name}، با وجود اختلاف قبلی می‌خواهم دربارهٔ {topic} دوباره صحبت کنیم."
     elif speaker.id == "sara":
         speaker_line = f"سلام {listener.name}! برای {topic} هم‌تیمی پیدا کردی؟"
     elif speaker.id == "aria":
@@ -77,8 +98,20 @@ def build_dialogue(speaker: Agent, listener: Agent, topic: str | None = None,
     else:
         speaker_line = f"{listener.name}، برای {topic} می‌توانیم صحبت کنیم."
 
-    if listener_hint:
+    if tone == "negative":
+        listener_line = f"برای {topic} بهتر است بعداً آرام‌تر صحبت کنیم."
+        if listener_hint:
+            listener_line = f"همان گفتگو را به یاد دارم؛ {listener_line}"
+    elif tone == "neutral":
+        listener_line = f"دربارهٔ {topic} می‌توانیم واقع‌بینانه بررسی کنیم."
+        if listener_hint:
+            listener_line = f"همان گفتگو را به یاد دارم؛ {listener_line}"
+    elif listener_hint:
         listener_line = f"بله، من هم همان گفتگو دربارهٔ {topic} را به یاد دارم؛ ادامه بدهیم."
+    elif listener_relationship is not None and listener_relationship.status == "friend":
+        listener_line = f"برای {topic} به تو اعتماد دارم و با هم هماهنگ می‌شویم."
+    elif listener_relationship is not None and listener_relationship.status == "strained":
+        listener_line = f"برای {topic} ابتدا باید آرام‌تر و شفاف‌تر صحبت کنیم."
     elif listener.id == "sara":
         listener_line = f"بله، برای {topic} می‌توانیم با هم هماهنگ کنیم."
     elif listener.id == "aria":
@@ -87,4 +120,4 @@ def build_dialogue(speaker: Agent, listener: Agent, topic: str | None = None,
         listener_line = f"برای {topic} ساعت ۱۴ تا ۱۶ در دفترم در دسترس هستم."
 
     memory_ids = tuple(dict.fromkeys(record.id for record in (speaker_hint, listener_hint) if record is not None))
-    return DialogueExchange(speaker.id, listener.id, topic, speaker_line, listener_line, memory_ids)
+    return DialogueExchange(speaker.id, listener.id, topic, speaker_line, listener_line, memory_ids, tone)

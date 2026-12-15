@@ -52,6 +52,38 @@ random_events:
   seed: 42                # null uses a nondeterministic local random generator
   types: [power_outage, guest_lecture, club_fair, cafeteria_special, rain, exam_announcement]
 
+social:
+  enabled: true
+  affinity_gain: 4        # positive conversation; negative tone applies -2x
+  trust_gain: 2
+  cooldown_ticks: 4       # repeated conversations still count, but gains are limited
+
+economy:
+  enabled: true
+  starting_money: 100
+  daily_allowance: 0      # optional money granted at each new simulated day
+  auto_buy: false         # opt in to buying food instead of free eating when affordable
+  prices:
+    food: 15
+    coffee: 8
+    snack: 6
+    book: 25
+
+academics:
+  enabled: true
+  assignment_due_day: 2
+  exam_due_day: 3
+  assignment_target: 40
+  exam_target: 70
+  class_duration_minutes: 60
+  study_gain: 10
+  class_gain: 15
+  assignment_gain: 20
+  late_penalty: 20
+  class_times:
+    math: "14:00"
+    programming: "15:00"
+
 llm:
   enabled: true           # optional; falls back to rules if Ollama is unavailable
   model: qwen2.5:3b

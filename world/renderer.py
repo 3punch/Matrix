@@ -6,6 +6,7 @@ from rich.layout import Layout
 from rich.panel import Panel
 from rich.text import Text
 
+from agents.academics import goal_title
 from agents.actions import DEFAULT_TARGETS, ActionKind
 from agents.agent import Agent, find_agent
 from sim.scheduler import Scheduler
@@ -103,7 +104,9 @@ def _action_status(agent: Agent, world: WorldMap, agents: tuple[Agent, ...] = ()
         status = f"talking → {target.display_name if target else action.agent}"
     else:
         labels = {"idle": "idle", "eat": "eating", "rest": "resting",
-                  "sleep": "sleeping", "study": "studying", "move_to": "moving", "talk_to": "talking"}
+                  "sleep": "sleeping", "study": "studying", "move_to": "moving", "talk_to": "talking",
+                  "buy": "buying", "attend_class": "in class", "submit_assignment": "submitting",
+                  "take_exam": "exam", "office_hours": "office hours"}
         status = labels.get(agent.current_action, agent.current_action)
     if action and agent.action_progress and action.kind.value != "move_to":
         status += f" {agent.action_progress}/{action.duration}"
@@ -145,8 +148,28 @@ def _agent_text(scheduler: Scheduler, compact: bool = False) -> Text:
         planner_state = scheduler._agent_planner_status.get(agent.id, scheduler.planner_status)
         planner = planner_state.upper() if planner_state == "llm" else planner_state
         planner_style = {"llm": "green", "planning": "yellow", "fallback": "red"}.get(planner_state, "dim")
+        relations = " ".join(f"{scheduler.get_agent(key).marker}:{value.trust}"
+                             for key, value in agent.relationships.items() if scheduler.get_agent(key))
+        if compact and multi and scheduler.config.social_enabled and relations:
+            text.append(f" • T:{relations}", style="magenta")
         text.append("\n")
         text.append(f"Planner: {planner}", style=planner_style)
+        if scheduler.config.economy_enabled and (compact or not multi or not scheduler.config.social_enabled):
+            text.append(f" • Money:{agent.money}", style="yellow")
+        if not compact and multi and scheduler.config.social_enabled and relations:
+            text.append("\n")
+            if scheduler.config.economy_enabled:
+                text.append(f"Money:{agent.money} • ", style="yellow")
+            text.append(f"Trust {relations}", style="magenta")
+        if scheduler.config.academic_enabled and agent.academic:
+            progress = agent.academic
+            text.append("\n")
+            if agent.id == "karimi":
+                summary = f"Acad teach:{progress.teaching_sessions} • office:{progress.office_sessions}"
+            else:
+                courses = ",".join(f"{key}:{value}" for key, value in progress.courses.items())
+                summary = f"Acad {courses} • {goal_title(progress.goal)}"
+            text.append(summary, style="cyan")
     return text
 
 
@@ -160,9 +183,11 @@ def _event_text(scheduler: Scheduler, width: int) -> Text:
             general = general[-1:]
         else:
             general = general[-2:] if dialogue else general[-4:]
-        important = [(index, event) for index, event in general if event.kind in ("reflection", "random_event")]
-        recent_important = [(index, event) for index, event in enumerate(events)
-                            if event.kind in ("reflection", "random_event")][-1:]
+        def important_event(event) -> bool:
+            return (event.kind in ("reflection", "random_event", "purchase", "relationship") or
+                    (event.kind == "academic" and event.event_type in ("assignment", "exam", "goal")))
+        important = [(index, event) for index, event in general if important_event(event)]
+        recent_important = [(index, event) for index, event in enumerate(events) if important_event(event)][-1:]
         if dialogue and recent_important and not important:
             general = general[-1:] + recent_important if width >= 74 else recent_important
         selected = [event for _, event in sorted({index: event for index, event in general + dialogue}.items())]
@@ -173,7 +198,8 @@ def _event_text(scheduler: Scheduler, width: int) -> Text:
             text.append("\n")
         line = Text()
         line.append(f"D{event.day} {event.time}  ", style="dim")
-        line.append(event.message, style={"reflection": "magenta", "random_event": "yellow"}.get(event.kind, ""))
+        line.append(event.message, style={"reflection": "magenta", "random_event": "yellow", "purchase": "green",
+                                          "relationship": "cyan", "academic": "cyan"}.get(event.kind, ""))
         if width >= 74 or event.kind != "dialogue":
             line.truncate(max(20, width - 6), overflow="ellipsis")
         text.append_text(line)
@@ -182,10 +208,12 @@ def _event_text(scheduler: Scheduler, width: int) -> Text:
     return text
 
 
-def layout_height(width: int, agent_count: int = 1) -> int:
+def layout_height(width: int, agent_count: int = 1, social_enabled: bool = False, academic_enabled: bool = False) -> int:
     if width >= 74:
-        return 24 if agent_count <= 2 else 30
-    return 32 if agent_count == 1 else (40 if agent_count == 2 else 46)
+        base = 24 if agent_count <= 2 else (32 if social_enabled else 30)
+    else:
+        base = 32 if agent_count == 1 else (40 if agent_count == 2 else 46)
+    return base + ((3 if agent_count == 3 else 2) if academic_enabled else 0)
 
 
 def build_layout(scheduler: Scheduler, width: int) -> Layout:
@@ -205,7 +233,9 @@ def build_layout(scheduler: Scheduler, width: int) -> Layout:
     else:
         root["body"].split_column(
             Layout(name="map", size=15),
-            Layout(name="agents", size=8 if count == 1 else (13 if count == 2 else 19)),
+            Layout(name="agents", size=(10 if scheduler.config.academic_enabled else 8) if count == 1 else
+                   ((15 if scheduler.config.academic_enabled else 13) if count == 2 else
+                    (22 if scheduler.config.academic_enabled else 19))),
         )
 
     title = Text.assemble(
@@ -231,4 +261,6 @@ def build_layout(scheduler: Scheduler, width: int) -> Layout:
 
 def render_snapshot(console: Console, scheduler: Scheduler) -> None:
     width = console.width
-    console.print(build_layout(scheduler, width), height=layout_height(width, len(scheduler.agents)), crop=False)
+    console.print(build_layout(scheduler, width), height=layout_height(width, len(scheduler.agents),
+                                                                    scheduler.config.social_enabled,
+                                                                    scheduler.config.academic_enabled), crop=False)
