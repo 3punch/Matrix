@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 import yaml
 
 from agents.academics import COURSES, DEFAULT_CLASS_TIMES, parse_time
+from agents.agent import MAX_AGENTS
 from agents.economy import DEFAULT_PRICES, SHOP_ITEMS
 from sim.events import DEFAULT_RANDOM_EVENT_TYPES, RANDOM_EVENT_DEFINITIONS
 
@@ -140,8 +141,8 @@ class SimulationConfig:
             raise ConfigError("simulation.days must be a positive integer or null")
         if type(self.ticks_per_plan) is not int or self.ticks_per_plan <= 0:
             raise ConfigError("simulation.ticks_per_plan must be a positive integer")
-        if type(self.agent_count) is not int or not 1 <= self.agent_count <= 3:
-            raise ConfigError("agents.count must be between 1 and 3")
+        if type(self.agent_count) is not int or not 1 <= self.agent_count <= MAX_AGENTS:
+            raise ConfigError(f"agents.count must be between 1 and {MAX_AGENTS}")
         if type(self.llm_enabled) is not bool:
             raise ConfigError("llm.enabled must be true or false")
         if not isinstance(self.llm_model, str) or not self.llm_model.strip():

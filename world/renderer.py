@@ -113,7 +113,34 @@ def _action_status(agent: Agent, world: WorldMap, agents: tuple[Agent, ...] = ()
     return status
 
 
+CROWD_THRESHOLD = 3  # above this many agents the panel switches to two lines per agent
+
+
+def _crowd_agent_text(scheduler: Scheduler) -> Text:
+    """Two lines per agent so a full roster still fits beside the map."""
+    text = Text()
+    for index, agent in enumerate(scheduler.agents):
+        if index:
+            text.append("\n")
+        location = scheduler.world.location_at(agent.position)
+        text.append(f"{agent.marker} {agent.display_name:<6}", style="bold cyan")
+        needs = agent.needs
+        text.append(f" E{needs.energy} H{needs.hunger} F{needs.focus} S{needs.social}\n")
+        text.append(f"  {location.label if location else 'outside'} • ", style="dim")
+        text.append(_action_status(agent, scheduler.world, tuple(scheduler.agents)), style="green")
+        if scheduler.config.academic_enabled and agent.academic:
+            if agent.id == "karimi":
+                text.append(f" • teach:{agent.academic.teaching_sessions}", style="cyan")
+            else:
+                text.append(" • " + ",".join(f"{key[:4]}:{value}" for key, value in agent.academic.courses.items()), style="cyan")
+    text.no_wrap = True
+    text.overflow = "ellipsis"
+    return text
+
+
 def _agent_text(scheduler: Scheduler, compact: bool = False) -> Text:
+    if len(scheduler.agents) > CROWD_THRESHOLD:
+        return _crowd_agent_text(scheduler)
     text = Text()
     multi = len(scheduler.agents) > 1
     for index, agent in enumerate(scheduler.agents):
@@ -209,6 +236,9 @@ def _event_text(scheduler: Scheduler, width: int) -> Text:
 
 
 def layout_height(width: int, agent_count: int = 1, social_enabled: bool = False, academic_enabled: bool = False) -> int:
+    if agent_count > CROWD_THRESHOLD:
+        agents_rows = agent_count * 2 + 2
+        return 3 + 7 + (max(17, agents_rows) if width >= 74 else 15 + agents_rows)
     if width >= 74:
         base = 24 if agent_count <= 2 else (32 if social_enabled else 30)
     else:
@@ -219,10 +249,11 @@ def layout_height(width: int, agent_count: int = 1, social_enabled: bool = False
 def build_layout(scheduler: Scheduler, width: int) -> Layout:
     count = len(scheduler.agents)
     root = Layout(name="root")
+    crowd = count > CROWD_THRESHOLD
     root.split_column(
         Layout(name="header", size=3),
         Layout(name="body", ratio=1),
-        Layout(name="log", size=6 if count == 1 or (width >= 74 and count == 2)
+        Layout(name="log", size=7 if crowd else 6 if count == 1 or (width >= 74 and count == 2)
                else (9 if width < 74 else 7)),
     )
     if width >= 74:
@@ -233,7 +264,7 @@ def build_layout(scheduler: Scheduler, width: int) -> Layout:
     else:
         root["body"].split_column(
             Layout(name="map", size=15),
-            Layout(name="agents", size=(10 if scheduler.config.academic_enabled else 8) if count == 1 else
+            Layout(name="agents", size=count * 2 + 2 if crowd else (10 if scheduler.config.academic_enabled else 8) if count == 1 else
                    ((15 if scheduler.config.academic_enabled else 13) if count == 2 else
                     (22 if scheduler.config.academic_enabled else 19))),
         )

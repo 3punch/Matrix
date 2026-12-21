@@ -64,8 +64,10 @@ class SimulationTests(unittest.TestCase):
                 load_config(path)
             path.write_text("agents:\n  count: 3\n", encoding="utf-8")
             self.assertEqual(load_config(path).agent_count, 3)
-            path.write_text("agents:\n  count: 4\n", encoding="utf-8")
-            with self.assertRaisesRegex(ConfigError, "between 1 and 3"):
+            path.write_text("agents:\n  count: 6\n", encoding="utf-8")
+            self.assertEqual(load_config(path).agent_count, 6)
+            path.write_text("agents:\n  count: 7\n", encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "between 1 and 6"):
                 load_config(path)
             path.write_text("llm:\n  enabled: true\n  model: phi3:mini\n", encoding="utf-8")
             config = load_config(path)

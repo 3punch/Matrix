@@ -21,7 +21,7 @@ from agents.academics import (CLASS_PRETRAVEL_REASON, COURSES, GOALS, TASKS, Aca
 from agents.actions import Action, ActionDispatcher, ActionKind, ActionResult
 from agents.agent import Agent, create_agents, find_agent
 from agents.behavior import RuleBasedBehavior
-from agents.dialogue import DialogueExchange, build_dialogue
+from agents.dialogue import PERSONAS, DialogueExchange, build_dialogue
 from agents.economy import SHOP_ITEMS, Transaction, normalize_item
 from agents.memory import MemoryKind, MemoryRecord, MemoryStore
 from agents.planner import LLMPlanner, PlanDecision, parse_plan
@@ -1129,7 +1129,8 @@ class Scheduler:
         listener = self.dispatcher.talk_target(action)
         if listener is None or not self.dispatcher._talk_allowed(speaker, listener):
             return
-        topic = action.topic or ("پروژه گروهی" if speaker.id == "sara" else
+        topic = action.topic or (PERSONAS[speaker.id][0] if speaker.id in PERSONAS else
+                                 "پروژه گروهی" if speaker.id == "sara" else
                                  "امتحان ریاضی" if speaker.id == "aria" else "مشاوره")
         limit = max(6, self.config.memory_retrieval_limit)
         speaker_memories = self.retrieve_memories(speaker, topic, limit=limit, kind=MemoryKind.OBSERVATION)

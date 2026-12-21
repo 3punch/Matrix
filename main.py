@@ -14,7 +14,7 @@ from rich.console import Console
 from rich.live import Live
 
 from agents.academics import COURSES, goal_title, normalize_course, normalize_goal, normalize_task_kind, parse_time
-from agents.agent import resolve_agent_id
+from agents.agent import AGENT_IDS, MAX_AGENTS, required_agent_count, resolve_agent_id, roster_help
 from agents.economy import SHOP_ITEMS, normalize_item, shop_catalog
 from agents.memory import MemoryStore
 from agents.social import TONES
@@ -27,6 +27,7 @@ from sim.showcase import run_showcase, showcase_config
 from world.renderer import build_layout, render_snapshot
 
 
+_ROSTER_EN = ", ".join(AGENT_IDS[:-1]) + f" or {AGENT_IDS[-1]}"
 DEFAULT_CONFIG = Path(__file__).resolve().with_name("config.yaml")
 
 
@@ -106,7 +107,8 @@ def _parser() -> argparse.ArgumentParser:
     days.add_argument("--unlimited", action="store_true", help="run until Ctrl+C instead of stopping after 7 days")
     parser.add_argument("--tick-seconds", type=_nonnegative_float, help="override real seconds between ticks")
     parser.add_argument("--movement-per-tick", type=_positive_int, help="maximum grid steps per tick (default: 1)")
-    parser.add_argument("--agents", type=int, choices=(1, 2, 3), help="active roster: 1 Aria, 2 +Sara, 3 +Dr Karimi")
+    parser.add_argument("--agents", type=int, choices=tuple(range(1, MAX_AGENTS + 1)),
+                        help="active roster: 1 Aria, 2 +Sara, 3 +Dr Karimi, 4 +Nima, 5 +Leila, 6 +Reza")
     llm = parser.add_mutually_exclusive_group()
     llm.add_argument("--llm", action="store_true", help="enable Ollama planning")
     llm.add_argument("--no-llm", action="store_true", help="disable Ollama and use rules only")
@@ -223,7 +225,7 @@ async def _check_llm(console: Console, config) -> int:
 def _show_memories(console: Console, config, agent: str, query: str | None) -> int:
     agent_id = resolve_agent_id(agent)
     if agent_id is None:
-        console.print("شناسهٔ ایجنت معتبر نیست؛ aria، sara یا karimi را وارد کن.", style="red", markup=False)
+        console.print(f"شناسهٔ ایجنت معتبر نیست؛ {roster_help()} را وارد کن.", style="red", markup=False)
         return 2
     if not config.memory_enabled:
         console.print("حافظه غیرفعال است.", style="red", markup=False)
@@ -261,7 +263,7 @@ def _show_shop(console: Console, config) -> int:
 def _show_agent_state(console: Console, config, agent: str, *, relationships: bool) -> int:
     agent_id = resolve_agent_id(agent)
     if agent_id is None:
-        console.print("شناسهٔ ایجنت معتبر نیست؛ aria، sara یا karimi را وارد کن.", style="red", markup=False)
+        console.print(f"شناسهٔ ایجنت معتبر نیست؛ {roster_help()} را وارد کن.", style="red", markup=False)
         return 2
     if relationships and not config.social_enabled:
         console.print("روابط و اعتماد غیرفعال است.", style="red", markup=False)
@@ -643,8 +645,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.buyer:
             buyer = resolve_agent_id(args.buyer)
             if buyer is None:
-                parser.error("--buyer accepts aria, sara or karimi (names and markers are also accepted)")
-            required = 3 if buyer == "karimi" else (2 if buyer == "sara" else 1)
+                parser.error(f"--buyer accepts {_ROSTER_EN} (names and markers are also accepted)")
+            required = required_agent_count(buyer)
             if config.agent_count < required:
                 if args.agents is not None:
                     parser.error(f"--buyer requires --agents {required}")
@@ -665,10 +667,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.talk:
             ids = [resolve_agent_id(value) for value in args.talk]
             if None in ids:
-                parser.error("--talk accepts aria, sara or karimi (names and markers are also accepted)")
+                parser.error(f"--talk accepts {_ROSTER_EN} (names and markers are also accepted)")
             if ids[0] == ids[1]:
                 parser.error("--talk requires two different agents")
-            required = 3 if "karimi" in ids else 2
+            required = max(2, *(required_agent_count(agent_id) for agent_id in ids))
             if config.agent_count < required:
                 if args.agents is not None:
                     parser.error(f"--talk requires --agents {required}")
@@ -695,8 +697,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 parser.error("--reflect requires memory; enable memory or omit --no-memory")
             agent_id = resolve_agent_id(value)
             if agent_id is None:
-                parser.error(f"{flag} accepts aria, sara or karimi (names and markers are also accepted)")
-            required = 3 if agent_id == "karimi" else (2 if agent_id == "sara" else 1)
+                parser.error(f"{flag} accepts {_ROSTER_EN} (names and markers are also accepted)")
+            required = required_agent_count(agent_id)
             if config.agent_count < required:
                 if args.agents is not None:
                     parser.error(f"{flag} requires --agents {required}")

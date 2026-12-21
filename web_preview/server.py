@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from agents.academics import goal_title, normalize_course, normalize_goal, normalize_task, normalize_task_kind
 from agents.actions import Action
+from agents.agent import MAX_AGENTS
 from agents.economy import normalize_item, shop_catalog
 from agents.social import TONES, normalize_tone
 from sim import get_version
@@ -378,7 +379,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {get_version()}")
     parser.add_argument("--host", default="0.0.0.0", help="bind address (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8000, help="HTTP port (default: 8000)")
-    parser.add_argument("--agents", type=int, choices=(1, 2, 3), default=2, help="active agents")
+    parser.add_argument("--agents", type=int, choices=tuple(range(1, MAX_AGENTS + 1)), default=MAX_AGENTS,
+                        help="active agents (default: all six)")
     parser.add_argument("--tick-seconds", type=float, default=2.0, help="real seconds between automatic ticks")
     parser.add_argument("--memory-db", default=":memory:", help="SQLite path; default is temporary memory")
     parser.add_argument("--memory-session", default="default", help="session tag for persistent state (default: default)")

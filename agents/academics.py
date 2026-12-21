@@ -20,8 +20,8 @@ class Course:
 
 
 COURSES = {
-    "math": Course("math", "ریاضی", "classroom_101", ("aria",)),
-    "programming": Course("programming", "برنامه‌نویسی", "classroom_102", ("sara",)),
+    "math": Course("math", "ریاضی", "classroom_101", ("aria", "nima", "reza")),
+    "programming": Course("programming", "برنامه‌نویسی", "classroom_102", ("sara", "leila", "reza")),
 }
 COURSE_ALIASES = {"ریاضی": "math", "ریاضیات": "math", "mathematics": "math", "math": "math",
                   "برنامه نویسی": "programming", "برنامه‌نویسی": "programming", "programming": "programming",

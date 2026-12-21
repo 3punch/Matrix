@@ -113,6 +113,9 @@ button { cursor: pointer; }
 .avatar { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; color: #07111b; background: var(--green); font: 900 15px Arial, sans-serif; }
 .avatar.sara { background: var(--purple); }
 .avatar.karimi { background: var(--orange); }
+.avatar.nima { background: #38bdf8; }
+.avatar.leila { background: #f472b6; }
+.avatar.reza { background: #facc15; }
 .agent-head h4 { margin: 0 0 3px; font-size: 13px; }
 .agent-head p { margin: 0; color: var(--muted); font-size: 10px; }
 .agent-meta { margin-inline-start: auto; text-align: left; color: var(--cyan); font: 10px Arial, sans-serif; }

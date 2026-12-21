@@ -16,6 +16,9 @@
     aria: { shirt: '#4ade80', dark: '#15803d', hair: '#3b2416', skin: '#f2c9a0' },
     sara: { shirt: '#a78bfa', dark: '#6d28d9', hair: '#1f1309', skin: '#e9b98f', long: true },
     karimi: { shirt: '#fb923c', dark: '#c2410c', hair: '#9ca3af', skin: '#d9a57b', glasses: true, tie: true },
+    nima: { shirt: '#38bdf8', dark: '#0369a1', hair: '#2a1b10', skin: '#f0c49b', cap: '#0c4a6e' },
+    leila: { shirt: '#f472b6', dark: '#be185d', hair: '#4a2511', skin: '#f2c9a0', long: true, glasses: true },
+    reza: { shirt: '#facc15', dark: '#a16207', hair: '#111827', skin: '#d9a57b', band: '#ef4444' },
   };
   const FALLBACK_STYLES = [
     { shirt: '#38bdf8', dark: '#0369a1', hair: '#2a1b10', skin: '#f0c49b' },
@@ -872,6 +875,12 @@
       ctx.fillStyle = s.hair;
       ctx.beginPath(); ctx.arc(x, y - 23.5 * u, 6.8 * u, Math.PI * 1.05, Math.PI * 1.95); ctx.fill();
       if (s.long) { ctx.fillRect(x - 6.8 * u, y - 24 * u, 2.6 * u, 9 * u); ctx.fillRect(x + 4.2 * u, y - 24 * u, 2.6 * u, 9 * u); }
+      if (s.cap) {
+        ctx.fillStyle = s.cap;
+        ctx.beginPath(); ctx.arc(x, y - 24.5 * u, 6.9 * u, Math.PI, Math.PI * 2); ctx.fill();
+        ctx.fillRect(x + (sprite.facing > 0 ? 2 : -9) * u, y - 25 * u, 7 * u, 2 * u);
+      }
+      if (s.band) { ctx.fillStyle = s.band; ctx.fillRect(x - 6.6 * u, y - 26 * u, 13.2 * u, 2 * u); }
       // face
       const look = sprite.facing * 1.6 * u;
       if (sleeping) {

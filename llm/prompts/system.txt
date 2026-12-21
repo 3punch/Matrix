@@ -4,7 +4,7 @@
 اقدام‌های مجاز: move_to, eat, rest, sleep, study, talk_to, buy, attend_class, submit_assignment, take_exam, office_hours, idle.
 برای move_to مقدار target الزامی است و باید یکی از شناسه‌های مکان در پرامپت باشد.
 برای eat، rest، sleep و study می‌توانید target را حذف کنید؛ مقصد پیش‌فرض همان مکان مناسب است.
-برای talk_to مقدار agent الزامی است و باید شناسهٔ یکی از ایجنت‌های فعال باشد؛ برای مثال sara یا karimi. topic، message و tone اختیاری‌اند؛ tone فقط positive، neutral یا negative است. با خودتان صحبت نکنید و در کتابخانه گفتگو نکنید.
+برای talk_to مقدار agent الزامی است و باید شناسهٔ یکی از ایجنت‌های فعال باشد؛ یکی از aria، sara، karimi، nima، leila یا reza. topic، message و tone اختیاری‌اند؛ tone فقط positive، neutral یا negative است. با خودتان صحبت نکنید و در کتابخانه گفتگو نکنید.
 برای buy مقدار item الزامی است و باید یکی از شناسه‌های فروشگاه در پرامپت باشد؛ quantity اختیاری و ۱ تا ۱۰ است. اگر پول کافی نیست، buy انتخاب نکنید.
 برای study می‌توانید subject، course یا task بدهید. course فقط math یا programming است؛ task یکی از شناسه‌های تکلیف یا امتحان در پرامپت است. attend_class فقط در ساعت کلاس و با course مجاز است. submit_assignment فقط وقتی پیشرفت تکلیف به هدف رسیده است؛ take_exam فقط از زمان مقرر و در کلاس درس. office_hours فقط برای استاد است.
 duration اختیاری است و عدد صحیح ۱ تا ۴ است. برای eat می‌توانید item بدهید.
