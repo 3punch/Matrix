@@ -86,6 +86,18 @@ class PreviewHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["clock"]["tick"], 0)
 
+    def test_world_renderer_is_served_and_linked(self):
+        status, content_type, body = self.request("GET", "/static/world.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", content_type)
+        script = body.decode("utf-8")
+        for feature in ("class WorldView", "drawBubbles", "drawLighting", "drawRain", "renderCard"):
+            self.assertIn(feature, script)
+        status, _, body = self.request("GET", "/")
+        self.assertIn("./static/world.js", body.decode("utf-8"))
+        status, _, body = self.request("GET", "/static/app.js")
+        self.assertIn("WorldView", body.decode("utf-8"))
+
     def test_post_control_and_error(self):
         status, _, body = self.request("POST", "/api/control", {"action": "step"})
         self.assertEqual(status, 200)

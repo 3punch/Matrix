@@ -74,44 +74,24 @@ function renderClock(state) {
   $('talk-tone').disabled = state.agents.length < 2;
 }
 
+let worldView = null;
+
 function renderMap(state) {
-  const map = $('map');
-  const positions = new Map();
-  state.agents.forEach((agent) => {
-    const key = `${agent.position.x},${agent.position.y}`;
-    if (!positions.has(key)) positions.set(key, []);
-    positions.get(key).push(agent);
-  });
-  const labels = new Map();
-  state.world.locations.forEach((location) => {
-    if (location.kind === 'corridor') return;
-    const [left, top, right] = location.bounds;
-    labels.set(`${Math.floor((left + right) / 2)},${top + 1}`, location.label);
-  });
-  const fragment = document.createDocumentFragment();
-  state.world.tiles.forEach((tile) => {
-    const node = document.createElement('div');
-    node.className = `tile ${tile.kind}${tile.door ? ' door' : ''}`;
-    node.title = `${tile.x}, ${tile.y} • ${tile.location || tile.kind}`;
-    const key = `${tile.x},${tile.y}`;
-    const occupants = positions.get(key) || [];
-    if (occupants.length) {
-      const marker = document.createElement('span');
-      marker.className = `agent-marker ${occupants.length > 1 ? 'shared' : occupants[0].id}`;
-      marker.textContent = occupants.length > 1 ? '*' : occupants[0].marker;
-      marker.title = occupants.map((agent) => agent.name).join('، ');
-      node.appendChild(marker);
-    } else if (labels.has(key)) {
-      const label = document.createElement('span');
-      label.className = 'room-label';
-      label.textContent = labels.get(key);
-      node.appendChild(label);
-    }
-    fragment.appendChild(node);
-  });
-  map.replaceChildren(fragment);
-  $('legend').innerHTML = state.world.locations.filter((item) => item.kind !== 'corridor').map((item) =>
-    `<span><i style="background:${colors[item.kind] || '#64748b'}"></i>${esc(item.name)}</span>`).join('');
+  if (!worldView && window.WorldView) {
+    worldView = new window.WorldView($('map'));
+    window.matrixWorld = worldView;
+    $('map').addEventListener('agentselect', (event) => {
+      selectedMemoryAgent = event.detail.id;
+      selectedAcademicAgent = event.detail.id;
+      selectedAcademicGoal = ''; selectedAcademicCourse = ''; selectedAcademicTask = '';
+      if (latest) { renderMemories(latest); renderAcademics(latest); }
+    });
+  }
+  if (worldView) worldView.update(state);
+  $('legend').innerHTML = state.world.locations.filter((item) => item.kind !== 'corridor').map((item) => {
+    const count = state.agents.filter((agent) => agent.location?.id === item.id).length;
+    return `<span><i style="background:${colors[item.kind] || '#64748b'}"></i>${esc(item.name)}${count ? ` <b>${count}</b>` : ''}</span>`;
+  }).join('');
 }
 
 function actionText(agent, state) {

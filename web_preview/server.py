@@ -326,7 +326,7 @@ def create_server(app: PreviewApp, host: str = "0.0.0.0", port: int = 8000) -> T
                 self._json(200, app.analysis())
             elif path == "/health":
                 self._json(200, {"status": "ok"})
-            elif path in ("/static/style.css", "/static/app.js"):
+            elif path in ("/static/style.css", "/static/app.js", "/static/world.js"):
                 name = path.rsplit("/", 1)[-1]
                 content_type = "text/css; charset=utf-8" if name.endswith(".css") else "application/javascript; charset=utf-8"
                 self._send(200, (STATIC_DIR / name).read_bytes(), content_type)
