@@ -91,12 +91,17 @@ class PreviewHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("javascript", content_type)
         script = body.decode("utf-8")
-        for feature in ("class WorldView", "drawBubbles", "drawLighting", "drawRain", "renderCard"):
+        for feature in ("class WorldView", "drawBubbles", "drawLighting", "drawRain", "renderCard",
+                        "selectAgent", "closeCard", "dragEnd", "compactQuery"):
             self.assertIn(feature, script)
         status, _, body = self.request("GET", "/")
         self.assertIn("./static/world.js", body.decode("utf-8"))
         status, _, body = self.request("GET", "/static/app.js")
         self.assertIn("WorldView", body.decode("utf-8"))
+        status, _, body = self.request("GET", "/static/style.css")
+        css = body.decode("utf-8")
+        for selector in (".world-card.sheet", ".world-sheet-backdrop", "safe-area-inset-bottom"):
+            self.assertIn(selector, css)
 
     def test_post_control_and_error(self):
         status, _, body = self.request("POST", "/api/control", {"action": "step"})

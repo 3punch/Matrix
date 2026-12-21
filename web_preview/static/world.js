@@ -87,11 +87,16 @@
           <button type="button" data-tool="full" title="تمام‌صفحه">⛶</button>
         </div>
         <div class="world-tooltip" hidden></div>
-        <div class="world-card" hidden></div>`;
+        <div class="world-sheet-backdrop" hidden></div>
+        <div class="world-card" role="dialog" aria-label="جزئیات ایجنت" tabindex="-1" hidden></div>`;
       this.canvas = root.querySelector('canvas');
       this.ctx = this.canvas.getContext('2d');
       this.tooltip = root.querySelector('.world-tooltip');
       this.card = root.querySelector('.world-card');
+      this.backdrop = root.querySelector('.world-sheet-backdrop');
+      this.compactQuery = window.matchMedia('(max-width: 640px), (pointer: coarse) and (max-width: 900px)');
+      this.compact = this.compactQuery.matches;
+      this.drag = null;
       this.hud = {
         phase: root.querySelector('[data-hud="phase"]'),
         weather: root.querySelector('[data-hud="weather"]'),
@@ -137,8 +142,96 @@
         });
       });
       this.card.addEventListener('click', (event) => {
-        if (event.target.closest('[data-close]')) { this.selected = null; this.card.hidden = true; }
+        if (event.target.closest('[data-close]')) { this.closeCard(); return; }
+        const tab = event.target.closest('[data-agent]');
+        if (tab) this.selectAgent(tab.dataset.agent);
       });
+      this.backdrop.addEventListener('click', () => this.closeCard());
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && this.selected) this.closeCard();
+      });
+      const onModeChange = () => { this.compact = this.compactQuery.matches; this.applyCardMode(); };
+      if (this.compactQuery.addEventListener) this.compactQuery.addEventListener('change', onModeChange);
+      else this.compactQuery.addListener?.(onModeChange);
+      // swipe the bottom sheet down to dismiss it
+      this.card.addEventListener('pointerdown', (event) => this.dragStart(event));
+      this.card.addEventListener('pointermove', (event) => this.dragMove(event));
+      this.card.addEventListener('pointerup', (event) => this.dragEnd(event));
+      this.card.addEventListener('pointercancel', (event) => this.dragEnd(event, true));
+    }
+
+    selectAgent(id) {
+      if (!id || !this.sprites.has(id)) return;
+      const opening = !this.selected;
+      this.selected = id;
+      this.renderCard(true);
+      if (opening && this.compact) this.card.focus({ preventScroll: true });
+      this.root.dispatchEvent(new CustomEvent('agentselect', { detail: { id }, bubbles: true }));
+    }
+
+    closeCard() {
+      if (!this.selected) return;
+      this.selected = null;
+      this.drag = null;
+      if (this.compact && !this.card.hidden) {
+        this.card.classList.add('closing');
+        this.card.style.transform = '';
+        this.backdrop.classList.add('closing');
+        clearTimeout(this.closeTimer);
+        this.closeTimer = setTimeout(() => {
+          if (this.selected) return;
+          this.card.hidden = true; this.backdrop.hidden = true;
+          this.card.classList.remove('closing'); this.backdrop.classList.remove('closing');
+        }, 220);
+      } else {
+        this.card.hidden = true; this.backdrop.hidden = true;
+      }
+      this.lockScroll(false);
+    }
+
+    applyCardMode() {
+      this.card.classList.toggle('sheet', this.compact);
+      this.card.setAttribute('aria-modal', this.compact ? 'true' : 'false');
+      const open = Boolean(this.selected) && !this.card.hidden;
+      this.backdrop.hidden = !(this.compact && open);
+      this.lockScroll(this.compact && open);
+    }
+
+    lockScroll(lock) {
+      if (lock === this.scrollLocked) return;
+      this.scrollLocked = lock;
+      document.documentElement.classList.toggle('world-sheet-open', lock);
+    }
+
+    dragStart(event) {
+      if (!this.compact || event.target.closest('button')) return;
+      const body = this.card.querySelector('.wc-body');
+      const onHandle = event.target.closest('[data-drag]');
+      if (!onHandle && body && body.scrollTop > 0) return;
+      this.drag = { id: event.pointerId, y: event.clientY, dy: 0, t: performance.now(), moved: false };
+    }
+
+    dragMove(event) {
+      if (!this.drag || event.pointerId !== this.drag.id) return;
+      const dy = event.clientY - this.drag.y;
+      if (!this.drag.moved && Math.abs(dy) < 6) return;
+      if (!this.drag.moved) { this.drag.moved = true; this.card.setPointerCapture?.(event.pointerId); this.card.classList.add('dragging'); }
+      this.drag.dy = Math.max(0, dy);
+      this.card.style.transform = `translateY(${this.drag.dy}px)`;
+      this.backdrop.style.opacity = String(clamp(1 - this.drag.dy / 320, 0.2, 1));
+      event.preventDefault();
+    }
+
+    dragEnd(event, cancelled = false) {
+      if (!this.drag || event.pointerId !== this.drag.id) return;
+      const { dy, t, moved } = this.drag;
+      this.drag = null;
+      this.card.classList.remove('dragging');
+      this.backdrop.style.opacity = '';
+      if (!moved) return;
+      const velocity = dy / Math.max(1, performance.now() - t);
+      if (!cancelled && (dy > 90 || velocity > 0.6)) this.closeCard();
+      else { this.card.style.transform = ''; this.renderCard(); }
     }
 
     pointer(event) {
@@ -151,7 +244,7 @@
       for (const sprite of this.sprites.values()) {
         const dx = px - sprite.sx; const dy = py - (sprite.sy - this.T * 0.25);
         const distance = Math.hypot(dx, dy);
-        if (distance < this.T * 0.6 && distance < bestDistance) { best = sprite; bestDistance = distance; }
+        if (distance < Math.max(this.T * 0.6, this.compact ? 24 : 14) && distance < bestDistance) { best = sprite; bestDistance = distance; }
       }
       return best;
     }
@@ -183,9 +276,8 @@
     onClick(event) {
       const p = this.pointer(event);
       const sprite = this.agentAt(p.x, p.y);
-      this.selected = sprite ? sprite.id : null;
-      this.renderCard();
-      if (sprite) this.root.dispatchEvent(new CustomEvent('agentselect', { detail: { id: sprite.id }, bubbles: true }));
+      if (sprite) this.selectAgent(sprite.id);
+      else this.closeCard();
     }
 
     locationAt(x, y) {
@@ -362,10 +454,18 @@
       return text;
     }
 
-    renderCard() {
-      if (!this.selected || !this.state) { this.card.hidden = true; return; }
+    renderCard(force = false) {
+      if (!this.selected || !this.state) {
+        if (!this.card.classList.contains('closing')) { this.card.hidden = true; this.backdrop.hidden = true; }
+        this.lockScroll(false);
+        return;
+      }
+      if (this.drag && this.drag.moved && !force) return; // don't rebuild mid-swipe
       const agent = this.state.agents.find((item) => item.id === this.selected);
-      if (!agent) { this.card.hidden = true; return; }
+      if (!agent) { this.closeCard(); return; }
+      clearTimeout(this.closeTimer);
+      this.card.classList.remove('closing'); this.backdrop.classList.remove('closing');
+      const scrollTop = this.card.querySelector('.wc-body')?.scrollTop || 0;
       const style = this.sprites.get(agent.id)?.style || FALLBACK_STYLES[0];
       const needs = Object.entries(agent.needs).map(([key, value]) => `
         <div class="wc-need"><span>${NEED_LABELS[key] || key}</span><i><b style="width:${clamp(value, 0, 100)}%;background:${NEED_COLORS[key] || '#94a3b8'}"></b></i><em>${value}</em></div>`).join('');
@@ -373,15 +473,27 @@
         const other = this.state.agents.find((item) => item.id === id);
         return other ? `<span>${escapeHtml(other.name)}: ${escapeHtml(rel.label)} (${rel.affinity})</span>` : '';
       }).join('');
+      const tabs = this.state.agents.length > 1 ? `<div class="wc-tabs" role="tablist">${this.state.agents.map((item) => {
+        const tabStyle = this.sprites.get(item.id)?.style || FALLBACK_STYLES[0];
+        return `<button type="button" role="tab" data-agent="${escapeHtml(item.id)}" aria-selected="${item.id === agent.id}" class="${item.id === agent.id ? 'active' : ''}" style="--agent:${tabStyle.shirt}"><i></i>${escapeHtml(item.name)}</button>`;
+      }).join('')}</div>` : '';
       this.card.innerHTML = `
+        <div class="wc-handle" data-drag aria-hidden="true"><span></span></div>
         <button type="button" class="wc-close" data-close aria-label="بستن">×</button>
+        ${tabs}
+        <div class="wc-body">
         <div class="wc-head"><span class="wc-avatar" style="background:${style.shirt}">${escapeHtml(agent.marker)}</span>
           <div><b>${escapeHtml(agent.name)} <small>${escapeHtml(agent.display_name)}</small></b><small>${escapeHtml(agent.role)}</small></div></div>
         <div class="wc-now">${ACTION_ICONS[agent.active_action?.kind || agent.current_action] || '•'} ${escapeHtml(this.actionLabel(agent))}<small>${escapeHtml(agent.location?.name || '')}</small></div>
-        ${needs}
+        <div class="wc-needs">${needs}</div>
         <div class="wc-meta"><span>🎯 ${escapeHtml(agent.goal || '')}</span>${agent.money != null ? `<span>💰 ${agent.money}</span>` : ''}${(agent.traits || []).map((t) => `<span>${escapeHtml(t)}</span>`).join('')}</div>
-        ${relations ? `<div class="wc-meta">${relations}</div>` : ''}`;
+        ${relations ? `<div class="wc-meta">${relations}</div>` : ''}
+        </div>`;
+      const body = this.card.querySelector('.wc-body');
+      if (body) body.scrollTop = scrollTop;
+      this.card.style.setProperty('--agent', style.shirt);
       this.card.hidden = false;
+      this.applyCardMode();
     }
 
     /* ---------- sprite motion ---------- */
