@@ -131,10 +131,60 @@ def create_karimi(world: WorldMap) -> Agent:
     )
 
 
+def create_nima(world: WorldMap) -> Agent:
+    return Agent(
+        id="nima", name="نیما", display_name="Nima", role="Math student • Year 2",
+        position=world.locations["library"].anchor, needs=Needs(energy=70, hunger=45, focus=60, social=35),
+        personality_traits=("کنجکاو", "پرحرف"), long_term_goal="کمک گرفتن برای تکلیف ریاضی",
+        home_location="classroom_101",
+    )
+
+
+def create_leila(world: WorldMap) -> Agent:
+    return Agent(
+        id="leila", name="لیلا", display_name="Leila", role="CS student • Year 2",
+        position=world.locations["classroom_102"].anchor, needs=Needs(energy=65, hunger=35, focus=85, social=30),
+        personality_traits=("بلندپرواز", "کمال‌گرا"), long_term_goal="نمرهٔ کامل در امتحان برنامه‌نویسی",
+        home_location="classroom_102",
+    )
+
+
+def create_reza(world: WorldMap) -> Agent:
+    return Agent(
+        id="reza", name="رضا", display_name="Reza", role="Math & CS student • Year 4",
+        position=world.locations["yard"].anchor, needs=Needs(energy=85, hunger=50, focus=45, social=55),
+        personality_traits=("ورزشکار", "خونسرد"), long_term_goal="گذراندن هر دو درس پیش از فارغ‌التحصیلی",
+        home_location="yard",
+    )
+
+
+# Order matters: --agents N activates the first N entries, so 1–3 keep their original meaning.
+ROSTER = (
+    ("aria", create_aria),
+    ("sara", create_sara),
+    ("karimi", create_karimi),
+    ("nima", create_nima),
+    ("leila", create_leila),
+    ("reza", create_reza),
+)
+AGENT_IDS = tuple(agent_id for agent_id, _ in ROSTER)
+MAX_AGENTS = len(ROSTER)
+AGENT_NAMES = {"aria": "آریا", "sara": "سارا", "karimi": "دکتر کریمی", "nima": "نیما", "leila": "لیلا", "reza": "رضا"}
+
+
 def create_agents(count: int, world: WorldMap) -> list[Agent]:
-    if type(count) is not int or not 1 <= count <= 3:
-        raise ValueError("agent count must be between 1 and 3")
-    return [create_aria(world), create_sara(world), create_karimi(world)][:count]
+    if type(count) is not int or not 1 <= count <= MAX_AGENTS:
+        raise ValueError(f"agent count must be between 1 and {MAX_AGENTS}")
+    return [factory(world) for _, factory in ROSTER[:count]]
+
+
+def required_agent_count(agent_id: str | None) -> int:
+    """Smallest roster size that includes ``agent_id`` (1 when unknown)."""
+    return AGENT_IDS.index(agent_id) + 1 if agent_id in AGENT_IDS else 1
+
+
+def roster_help() -> str:
+    return "، ".join(AGENT_IDS[:-1]) + f" یا {AGENT_IDS[-1]}"
 
 
 AGENT_ALIASES = {
@@ -142,6 +192,9 @@ AGENT_ALIASES = {
     "sara": "sara", "سارا": "sara", "s": "sara",
     "karimi": "karimi", "dr karimi": "karimi", "dr. karimi": "karimi", "professor karimi": "karimi",
     "دکتر کریمی": "karimi", "کریمی": "karimi", "k": "karimi",
+    "nima": "nima", "نیما": "nima", "n": "nima",
+    "leila": "leila", "layla": "leila", "لیلا": "leila", "l": "leila",
+    "reza": "reza", "رضا": "reza", "r": "reza",
 }
 
 

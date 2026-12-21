@@ -26,9 +26,23 @@ def _clean(text: str, limit: int = 180) -> str:
     return re.sub(r"[\x00-\x1f\x7f]", " ", text).strip()[:limit]
 
 
+# Default topic, opening line and friendly reply for roster members added after the
+# original trio; ``{listener}``/``{topic}`` are filled in at runtime.
+PERSONAS = {
+    "nima": ("تکلیف ریاضی", "{listener}، این مسئلهٔ {topic} را بلدی؟ کمکم می‌کنی؟",
+             "حتماً! سؤالت دربارهٔ {topic} را بپرس، با هم حلش می‌کنیم."),
+    "leila": ("امتحان برنامه‌نویسی", "{listener}، برای {topic} برنامهٔ مرور داری؟ من همه‌چیز را دقیق می‌خواهم.",
+              "برای {topic} یک برنامهٔ مرور دقیق دارم؛ با هم پیش برویم."),
+    "reza": ("فوتبال در حیاط", "{listener}، بعد از کلاس برای {topic} می‌آیی؟",
+             "اگر کارهایم تمام شد، برای {topic} حتماً می‌آیم."),
+}
+
+
 def _topic(speaker: Agent, listener: Agent, topic: str | None) -> str:
     if topic and topic.strip():
         return _clean(topic, 80)
+    if speaker.id in PERSONAS:
+        return PERSONAS[speaker.id][0]
     if speaker.id == "sara":
         return "پروژه گروهی"
     if speaker.id == "aria":
@@ -91,6 +105,8 @@ def build_dialogue(speaker: Agent, listener: Agent, topic: str | None = None,
         speaker_line = f"{listener.name}، از همراهی تو خوشحالم؛ دربارهٔ {topic} با هم صحبت کنیم؟"
     elif speaker_relationship is not None and speaker_relationship.status == "strained":
         speaker_line = f"{listener.name}، با وجود اختلاف قبلی می‌خواهم دربارهٔ {topic} دوباره صحبت کنیم."
+    elif speaker.id in PERSONAS:
+        speaker_line = PERSONAS[speaker.id][1].format(listener=listener.name, topic=topic)
     elif speaker.id == "sara":
         speaker_line = f"سلام {listener.name}! برای {topic} هم‌تیمی پیدا کردی؟"
     elif speaker.id == "aria":
@@ -112,6 +128,8 @@ def build_dialogue(speaker: Agent, listener: Agent, topic: str | None = None,
         listener_line = f"برای {topic} به تو اعتماد دارم و با هم هماهنگ می‌شویم."
     elif listener_relationship is not None and listener_relationship.status == "strained":
         listener_line = f"برای {topic} ابتدا باید آرام‌تر و شفاف‌تر صحبت کنیم."
+    elif listener.id in PERSONAS:
+        listener_line = PERSONAS[listener.id][2].format(listener=speaker.name, topic=topic)
     elif listener.id == "sara":
         listener_line = f"بله، برای {topic} می‌توانیم با هم هماهنگ کنیم."
     elif listener.id == "aria":

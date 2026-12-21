@@ -8,7 +8,7 @@ simulation:
   ticks_per_plan: 4       # first tick, then every 4 ticks
 
 agents:
-  count: 2                # 1=Aria, 2=Aria+Sara, 3=plus Dr Karimi
+  count: 2                # 1=Aria, 2=+Sara, 3=+Dr Karimi, 4=+Nima, 5=+Leila, 6=+Reza
 
 behavior:
   hunger_threshold: 65    # eat at or above this value

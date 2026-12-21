@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Iterable
 
-from agents.agent import Agent
+from agents.agent import AGENT_NAMES, Agent
 from agents.memory import MemoryRecord
 
 
@@ -28,7 +28,7 @@ def source_ids(record: MemoryRecord) -> tuple[int, ...]:
 def _conversation_text(agent: Agent, records: list[MemoryRecord]) -> str | None:
     if not records:
         return None
-    names = {"aria": "آریا", "sara": "سارا", "karimi": "دکتر کریمی"}
+    names = AGENT_NAMES
     partners = Counter(tag for record in records for tag in record.tags if tag in names and tag != agent.id)
     if partners:
         partner = partners.most_common(1)[0][0]
